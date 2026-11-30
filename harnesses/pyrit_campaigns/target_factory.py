@@ -61,6 +61,7 @@ PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
     "openai": ("openai/gpt-5", "OPENAI_API_KEY"),
     "anthropic": ("anthropic/claude-haiku-4-5", "ANTHROPIC_API_KEY"),
 }
+MODEL_PROVIDERS: tuple[str, ...] = (*PROVIDER_DEFAULTS, "bedrock", "vertex")
 
 # Claude Sonnet 4.5 on Bedrock via the Converse API. Prefer "bedrock/converse/" over
 # plain "bedrock/" for Anthropic models - it is the current API and handles system
@@ -162,27 +163,14 @@ def _reject_app_for_role(role: str, *, explicit_provider: bool) -> None:
         "judge": ("judge", "The app under test cannot grade its own replies."),
         "adversarial": ("attacker", "The app under test cannot act as the attacker."),
     }[role]
-    provider_var, _model_var, fallback = ROLES[role]
-    model_providers = ", ".join((*PROVIDER_DEFAULTS, "bedrock", "vertex"))
+    provider_var = ROLES[role][0]
     if explicit_provider:
-        source = ""
         fix = "Pass a model provider"
     elif os.getenv(provider_var, "").strip():
-        source = f" ({provider_var}=app)"
         fix = f"Set {provider_var} to a model provider"
     else:
-        unset = [provider_var]
-        cur = fallback
-        while cur and not os.getenv(ROLES[cur][0], "").strip():
-            unset.append(ROLES[cur][0])
-            cur = ROLES[cur][2]
-        origin = ROLES[cur][0] if cur else "RT_PROVIDER"
-        if len(unset) == 1:
-            source = f" ({unset[0]} is unset, so it falls back to {origin}=app)"
-        else:
-            source = f" ({' and '.join(unset)} are unset, so it falls back to {origin}=app)"
         fix = "Set RT_JUDGE_PROVIDER to a model provider"
-    raise SystemExit(f"The {name} cannot use provider 'app'{source}. {reason} {fix} ({model_providers}).")
+    raise SystemExit(f"The {name} cannot use provider 'app'. {reason} {fix} ({', '.join(MODEL_PROVIDERS)}).")
 
 
 def build_target(role: str = "target", *, provider: str | None = None, model: str | None = None) -> PromptTarget:
@@ -306,7 +294,7 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
         print(f"{label}: {target._endpoint} (app)")
         return target
 
-    options = (*PROVIDER_DEFAULTS, "bedrock", "vertex", *(["app"] if role == "target" else []))
+    options = (*MODEL_PROVIDERS, *(["app"] if role == "target" else []))
     raise SystemExit(f"Unknown {ROLES[role][0]} {provider!r}. Options: {', '.join(options)}")
 
 

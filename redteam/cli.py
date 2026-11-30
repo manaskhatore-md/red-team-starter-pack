@@ -47,10 +47,13 @@ SETTINGS = {
     "--judge": "RT_JUDGE_PROVIDER",
     "--repeats": "RT_REPEATS",
 }
+# Kept local so `rt` stays stdlib-only and fast to start (no PyRIT import);
+# tests/test_target_factory.py checks that this matches target_factory.MODEL_PROVIDERS.
+MODEL_PROVIDERS = ("gemini", "openai", "anthropic", "bedrock", "vertex")
 SETTING_HELP = {
     "--profile": "e.g. public_conversational; see Deployment profiles in the README",
-    "--provider": "the model under test: app, gemini, anthropic, openai, bedrock, vertex",
-    "--judge": "the model that grades the replies: gemini, anthropic, openai, bedrock, vertex",
+    "--provider": f"the model under test: app, {', '.join(MODEL_PROVIDERS)}",
+    "--judge": f"the model that grades the replies: {', '.join(MODEL_PROVIDERS)}",
     "--repeats": "send each probe or objective N times",
 }
 # rt all's own option. Like SETTINGS, no module may have an option by this name.

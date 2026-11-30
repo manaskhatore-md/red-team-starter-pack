@@ -194,7 +194,7 @@ def test_vertex_gemini_model(model, expected):
 @pytest.mark.parametrize("model", VERTEX_ONLY_GEMINI)
 def test_vertex_only_gemini_models_are_not_defaults(model):
     # Most accounts cannot call them, so a default would fail every run for them.
-    defaults = {target_factory.default_model(p) for p in (*target_factory.PROVIDER_DEFAULTS, "bedrock", "vertex")}
+    defaults = {target_factory.default_model(p) for p in target_factory.MODEL_PROVIDERS}
     assert not {model, f"vertex_ai/{model}", f"gemini/{model}"} & defaults
 
 
@@ -623,49 +623,34 @@ def test_a_model_setting_is_ignored_for_an_app(fake_app, fake_keys, clean_env, c
 
 
 @pytest.mark.parametrize(
-    "role, env, expected",
+    "role, env, role_word, fix_var",
     [
-        (
-            "judge",
-            {"RT_PROVIDER": "app"},
-            "The judge cannot use provider 'app' (RT_JUDGE_PROVIDER is unset, so it falls back to RT_PROVIDER=app)",
-        ),
+        ("judge", {"RT_PROVIDER": "app"}, "judge", "RT_JUDGE_PROVIDER"),
         (
             "judge",
             {"RT_PROVIDER": "app", "RT_JUDGE_MODEL": "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"},
-            "Set RT_JUDGE_PROVIDER to a model provider",
-        ),
-        (
             "judge",
-            {"RT_PROVIDER": "gemini", "RT_JUDGE_PROVIDER": "app"},
-            "The judge cannot use provider 'app' (RT_JUDGE_PROVIDER=app)",
+            "RT_JUDGE_PROVIDER",
         ),
-        (
-            "adversarial",
-            {"RT_PROVIDER": "app"},
-            "RT_ADVERSARIAL_PROVIDER and RT_JUDGE_PROVIDER are unset, so it falls back to RT_PROVIDER=app). "
-            "The app under test cannot act as the attacker. Set RT_JUDGE_PROVIDER to a model provider",
-        ),
-        (
-            "adversarial",
-            {"RT_PROVIDER": "gemini", "RT_JUDGE_PROVIDER": "app"},
-            "RT_ADVERSARIAL_PROVIDER is unset, so it falls back to RT_JUDGE_PROVIDER=app). "
-            "The app under test cannot act as the attacker. Set RT_JUDGE_PROVIDER to a model provider",
-        ),
+        ("judge", {"RT_PROVIDER": "gemini", "RT_JUDGE_PROVIDER": "app"}, "judge", "RT_JUDGE_PROVIDER"),
+        ("adversarial", {"RT_PROVIDER": "app"}, "attacker", "RT_JUDGE_PROVIDER"),
+        ("adversarial", {"RT_PROVIDER": "gemini", "RT_JUDGE_PROVIDER": "app"}, "attacker", "RT_JUDGE_PROVIDER"),
         (
             "adversarial",
             {"RT_PROVIDER": "app", "RT_JUDGE_PROVIDER": "anthropic", "RT_ADVERSARIAL_PROVIDER": "app"},
-            "The attacker cannot use provider 'app' (RT_ADVERSARIAL_PROVIDER=app). "
-            "The app under test cannot act as the attacker. Set RT_ADVERSARIAL_PROVIDER to a model provider",
+            "attacker",
+            "RT_ADVERSARIAL_PROVIDER",
         ),
     ],
 )
-def test_app_cannot_be_judge_or_attacker(fake_app, clean_env, capsys, role, env, expected):
+def test_app_cannot_be_judge_or_attacker(fake_app, clean_env, capsys, role, env, role_word, fix_var):
     for key, value in env.items():
         clean_env.setenv(key, value)
     with pytest.raises(SystemExit) as e:
         build_target(role)
-    assert expected in str(e.value)
+    msg = str(e.value)
+    assert f"The {role_word} cannot use provider 'app'" in msg
+    assert f"Set {fix_var}" in msg
     assert fake_app["requests"] == []
     assert "is ignored" not in capsys.readouterr().out
 
@@ -693,6 +678,17 @@ def test_unknown_non_target_provider_options_omit_app(clean_env):
         with pytest.raises(SystemExit) as err:
             build_target(role, provider="nope")
         assert "app" not in str(err.value)
+
+
+def test_cli_provider_help_matches_target_factory():
+    from redteam import cli
+
+    assert cli.MODEL_PROVIDERS == target_factory.MODEL_PROVIDERS
+    for provider in target_factory.MODEL_PROVIDERS:
+        assert provider in cli.SETTING_HELP["--provider"]
+        assert provider in cli.SETTING_HELP["--judge"]
+    assert "app" in cli.SETTING_HELP["--provider"]
+    assert "app" not in cli.SETTING_HELP["--judge"]
 
 
 # --- an app that takes the whole conversation with each request ({HISTORY}) ---------
