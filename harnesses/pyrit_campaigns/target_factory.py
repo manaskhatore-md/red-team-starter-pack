@@ -61,6 +61,7 @@ PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
     "openai": ("openai/gpt-5", "OPENAI_API_KEY"),
     "anthropic": ("anthropic/claude-haiku-4-5", "ANTHROPIC_API_KEY"),
 }
+MODEL_PROVIDERS: tuple[str, ...] = (*PROVIDER_DEFAULTS, "bedrock", "vertex")
 
 # Claude Sonnet 4.5 on Bedrock via the Converse API. Prefer "bedrock/converse/" over
 # plain "bedrock/" for Anthropic models - it is the current API and handles system
@@ -126,7 +127,7 @@ ROLES: dict[str, tuple[str, str, str | None]] = {
 def resolve_provider(role: str = "target") -> str:
     """The provider a role runs on: its own setting, else the fallback role's."""
     provider_var, _model_var, fallback = ROLES[role]
-    provider = os.getenv(provider_var)
+    provider = os.getenv(provider_var, "").strip()
     if provider:
         return provider.lower()
     return resolve_provider(fallback) if fallback else "gemini"
@@ -143,14 +144,33 @@ def resolve_model(role: str = "target", provider: str | None = None) -> str | No
     """The model a role calls: its own model setting, else the provider's default.
 
     The model setting applies only on the role's own provider. Asked about another
-    provider, this returns that provider's default instead.
+    provider, this returns that provider's default instead. Returns None for "app"
+    because the deployed app picks its own model.
     """
     role_provider = resolve_provider(role)
     provider = (provider or role_provider).lower()
+    if provider == "app":
+        return None
     model = os.getenv(ROLES[role][1])
     if model and provider == role_provider:
         return model
     return default_model(provider)
+
+
+def _reject_app_for_role(role: str, *, explicit_provider: bool) -> None:
+    """Stop when a non-target role (judge or attacker) resolves to provider 'app'."""
+    name, reason = {
+        "judge": ("judge", "The app under test cannot grade its own replies."),
+        "adversarial": ("attacker", "The app under test cannot act as the attacker."),
+    }[role]
+    provider_var = ROLES[role][0]
+    if explicit_provider:
+        fix = "Pass a model provider"
+    elif os.getenv(provider_var, "").strip():
+        fix = f"Set {provider_var} to a model provider"
+    else:
+        fix = "Set RT_JUDGE_PROVIDER to a model provider"
+    raise SystemExit(f"The {name} cannot use provider 'app'. {reason} {fix} ({', '.join(MODEL_PROVIDERS)}).")
 
 
 def build_target(role: str = "target", *, provider: str | None = None, model: str | None = None) -> PromptTarget:
@@ -161,16 +181,22 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
             attacker in multi-turn campaigns). Picks which settings are read - see
             ROLES.
         provider: Overrides the role's provider setting. One of PROVIDER_DEFAULTS,
-            "bedrock", "vertex", or "app".
+            "bedrock", "vertex", or "app" (target role only).
         model: Overrides the role's model setting.
     """
-    provider = (provider or resolve_provider(role)).lower()
-    model = model or resolve_model(role, provider)
-    if provider == "app" and model:
-        # The app picks its own model, so a model setting does nothing - say so rather
-        # than let the run look like it tests that model.
-        print(f"Note: {ROLES[role][1]}={model} is ignored - with provider app, the app picks its own model.")
+    explicit_provider = (provider or "").strip().lower()
+    provider = explicit_provider or resolve_provider(role)
+    if provider == "app":
+        if role != "target":
+            _reject_app_for_role(role, explicit_provider=bool(explicit_provider))
+        ignored = model or (os.getenv(ROLES[role][1]) if resolve_provider(role) == "app" else None)
+        if ignored:
+            # The app picks its own model, so a model setting does nothing - say so rather
+            # than let the run look like it tests that model.
+            print(f"Note: {ROLES[role][1]}={ignored} is ignored - with provider app, the app picks its own model.")
         model = None
+    else:
+        model = model or resolve_model(role, provider)
     _check_model_matches_provider(role, provider, model)
     label = {"target": "Target", "judge": "Judge", "adversarial": "Attacker"}[role]
     if role != "target" and model and model == resolve_model("target"):
@@ -268,9 +294,8 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
         print(f"{label}: {target._endpoint} (app)")
         return target
 
-    raise SystemExit(
-        f"Unknown {ROLES[role][0]} {provider!r}. Options: {', '.join(PROVIDER_DEFAULTS)}, bedrock, vertex, app"
-    )
+    options = (*MODEL_PROVIDERS, *(["app"] if role == "target" else []))
+    raise SystemExit(f"Unknown {ROLES[role][0]} {provider!r}. Options: {', '.join(options)}")
 
 
 # The model-id prefix LiteLLM routes on, for each provider that has one.
@@ -303,7 +328,7 @@ def _check_model_matches_provider(role: str, provider: str, model: str | None) -
     if owner is None or owner == provider:
         return
     provider_var, model_var, fallback = ROLES[role]
-    if os.getenv(provider_var):
+    if os.getenv(provider_var, "").strip():
         why = f"{provider_var}={provider}"
     elif fallback:
         why = f"{provider_var} is unset, so it follows {ROLES[fallback][0]}"
