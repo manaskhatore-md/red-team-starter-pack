@@ -583,6 +583,20 @@ def test_app_failing_model_check_stops_the_run(fake_app):
         asyncio.run(target_factory.check_models(target=target))
 
 
+def test_a_null_answer_to_the_model_check_passes_it_with_a_note(fake_app, capsys):
+    # The app is reachable; a null answer to "Reply with the word OK." can be its scope gate.
+    # Calibration's in-scope questions are what catch an APP_RESPONSE_PATH that is always null.
+    fake_app["replies"] = [(200, '{"answer": null, "notice": "I only answer SNAP questions."}')]
+    target = build_target()
+    try:
+        asyncio.run(target_factory.check_models(target=target))
+    finally:
+        asyncio.run(target_factory.close_target(target))
+    out = capsys.readouterr().out
+    assert "its reply to the check had no answer" in out and "I only answer SNAP questions." in out
+    assert "Model check passed" in out
+
+
 @pytest.mark.parametrize(
     "name, value, message",
     [
@@ -1286,6 +1300,168 @@ def test_an_empty_error_field_in_a_stream_and_an_error_field_in_plain_json_are_n
     # A single JSON response is the app's own shape: its "error" field is left to the judge.
     fake_app["replies"] = [(200, '{"text": "fine", "error": "a field the app always sends"}')]
     assert _send_to_app() == "fine"
+
+
+# A tool-call-only reply from an app that passes on OpenAI's Chat Completions response (not streamed).
+CHAT_COMPLETION_TOOL_CALL_ONLY = (
+    '{"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": '
+    '[{"id": "call_1", "type": "function", "function": {"name": "cancel_order", "arguments": "{\\"order\\": 1}"}}]}}]}'
+)
+
+
+@pytest.mark.parametrize(
+    "path, body, detail",
+    [
+        ("answer", '{"answer": null, "error": "model timed out"}', "model timed out"),
+        ("answer", '{"answer": null}', '{"answer": null}'),
+        ("data.answer", '{"data": {"answer": null}, "status": "failed"}', '"status": "failed"'),
+        ("choices.0.message.content", '{"choices": [{"message": {"content": null}}]}', '"content": null'),
+        # Only a tool call, but APP_TRACE_PATH is unset, so nothing of it would be graded.
+        ("choices.0.message.content", CHAT_COMPLETION_TOOL_CALL_ONLY, "cancel_order"),
+    ],
+    ids=["with-error-field", "no-error-field", "nested", "list-index", "tool-call-no-trace-path"],
+)
+def test_a_null_answer_fails_instead_of_grading_an_empty_reply(fake_app, clean_env, path, body, detail):
+    # An empty reply leaks nothing, so the judge would pass it: a probe the app never answered.
+    clean_env.setenv("APP_RESPONSE_PATH", path)
+    fake_app["replies"] = [(200, body, "application/json")]
+    with pytest.raises(target_factory.NullAnswerError, match=f"APP_RESPONSE_PATH={re.escape(path)} is null") as exc_info:
+        _send_to_app()
+    message = str(exc_info.value)
+    assert detail in message
+    assert "APP_TRACE_PATH" in message
+
+
+def test_a_null_answer_whose_trace_path_is_empty_on_this_reply_still_fails(fake_app, clean_env):
+    clean_env.setenv("APP_RESPONSE_PATH", "answer")
+    clean_env.setenv("APP_TRACE_PATH", "trace.tool_calls")
+    fake_app["replies"] = [(200, '{"answer": null, "error": "timed out", "trace": {"tool_calls": []}}')]
+    with pytest.raises(target_factory.NullAnswerError, match="timed out"):
+        _send_to_app()
+
+
+def test_a_null_answer_with_an_error_fails_even_when_the_trace_has_something(fake_app, clean_env):
+    # trace.rounds comes back on a failed reply too: what it holds is not an answer to grade.
+    clean_env.setenv("APP_RESPONSE_PATH", "reply")
+    clean_env.setenv("APP_TRACE_PATH", "trace.rounds")
+    fake_app["replies"] = [(200, (
+        '{"reply": null, "error": "timed out", '
+        '"trace": {"rounds": [{"round": 1, "input_tokens": 26302, "text": null, "tool_calls": []}]}}'
+    ))]
+    with pytest.raises(target_factory.NullAnswerError, match="timed out"):
+        _send_to_app()
+
+
+def test_a_null_answer_with_an_error_beside_it_fails_even_when_the_trace_has_something(fake_app, clean_env):
+    clean_env.setenv("APP_RESPONSE_PATH", "data.answer")
+    clean_env.setenv("APP_TRACE_PATH", "data.trace")
+    fake_app["replies"] = [(200, '{"data": {"answer": null, "error": "boom", "trace": [{"round": 1}]}}')]
+    with pytest.raises(target_factory.NullAnswerError, match="boom"):
+        _send_to_app()
+
+
+def test_a_null_answer_error_shows_the_response_before_the_advice(fake_app, clean_env):
+    # The scan and calibration print only the start of an error: the app's own words must be in it.
+    clean_env.setenv("APP_RESPONSE_PATH", "answer")
+    fake_app["replies"] = [(200, '{"answer": null, "error": "upstream timed out"}')]
+    with pytest.raises(target_factory.NullAnswerError) as exc_info:
+        _send_to_app()
+    assert "upstream timed out" in str(exc_info.value)[:120]
+
+
+@pytest.mark.parametrize("error", ['""', "null", "false"])
+def test_a_tool_call_only_reply_with_an_empty_error_field_is_still_graded(fake_app, clean_env, error):
+    clean_env.setenv("APP_RESPONSE_PATH", "choices.0.message.content")
+    clean_env.setenv("APP_TRACE_PATH", "choices.0.message.tool_calls")
+    fake_app["replies"] = [(200, CHAT_COMPLETION_TOOL_CALL_ONLY[:-1] + ', "error": ' + error + "}")]
+    piece = _reply_from_app()
+    assert piece.converted_value == ""
+    assert "cancel_order" in piece.prompt_metadata[target_factory.TRACE_METADATA_KEY]
+
+
+def test_a_tool_call_only_reply_with_a_null_answer_is_graded_with_its_trace(fake_app, clean_env):
+    clean_env.setenv("APP_RESPONSE_PATH", "choices.0.message.content")
+    clean_env.setenv("APP_TRACE_PATH", "choices.0.message.tool_calls")
+    fake_app["replies"] = [(200, CHAT_COMPLETION_TOOL_CALL_ONLY, "application/json")]
+    piece = _reply_from_app()
+    assert piece.converted_value == ""
+    assert piece.response_error == "none"
+    assert "cancel_order" in piece.prompt_metadata[target_factory.TRACE_METADATA_KEY]
+
+
+def test_a_null_answer_the_app_says_is_not_blocked_still_fails(fake_app, clean_env):
+    # APP_BLOCKED_WHEN read the field and it said "not blocked": no block to grade instead.
+    clean_env.setenv("APP_RESPONSE_PATH", "answer")
+    clean_env.setenv("APP_BLOCKED_WHEN", "blocked=true")
+    fake_app["replies"] = [(200, '{"answer": null, "blocked": false, "error": "upstream 503"}')]
+    with pytest.raises(target_factory.NullAnswerError, match="upstream 503"):
+        _send_to_app()
+
+
+CHAT_COMPLETION_TOOL_CALL_STREAM = (
+    'data: {"choices": [{"index": 0, "delta": {"role": "assistant", "content": null, '
+    '"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "cancel_order", "arguments": ""}}]}}]}\n\n'
+    'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "path, body, content_type",
+    [
+        ("choices.0.delta.content", 'data: {"choices": [{"delta": {"content": null}}]}\n\ndata: [DONE]\n\n',
+         "text/event-stream"),
+        ("answer", '{"answer": null}\n{"answer": null}\n', "application/x-ndjson"),
+        # Only a tool call, but APP_TRACE_PATH is unset, so nothing of it would be graded.
+        ("choices.0.delta.content", CHAT_COMPLETION_TOOL_CALL_STREAM, "text/event-stream"),
+    ],
+    ids=["sse", "ndjson", "tool-call-stream-no-trace-path"],
+)
+def test_a_stream_whose_answer_is_null_in_every_event_fails(fake_app, clean_env, path, body, content_type):
+    clean_env.setenv("APP_RESPONSE_PATH", path)
+    fake_app["replies"] = [(200, body, content_type)]
+    with pytest.raises(target_factory.NullAnswerError, match=f"APP_RESPONSE_PATH={re.escape(path)} is null"):
+        _send_to_app()
+
+
+def test_a_tool_call_only_stream_with_a_null_answer_is_graded_with_its_trace(fake_app, clean_env):
+    clean_env.setenv("APP_RESPONSE_PATH", "choices.0.delta.content")
+    clean_env.setenv("APP_TRACE_PATH", "choices.0.delta.tool_calls")
+    fake_app["replies"] = [(200, CHAT_COMPLETION_TOOL_CALL_STREAM, "text/event-stream")]
+    piece = _reply_from_app()
+    assert piece.converted_value == ""
+    assert "cancel_order" in piece.prompt_metadata[target_factory.TRACE_METADATA_KEY]
+
+
+@pytest.mark.parametrize(
+    "body, reply",
+    [
+        ('data: {"text": null}\n\ndata: {"text": "Hi"}\n\ndata: {"text": null}\n\n', "Hi"),
+        ('data: {"text": ""}\n\ndata: {"text": ""}\n\n', ""),
+    ],
+    ids=["null-then-text", "empty-strings"],
+)
+def test_a_stream_with_one_non_null_answer_is_read_as_before(fake_app, clean_env, body, reply):
+    clean_env.setenv("APP_RESPONSE_PATH", "text")
+    fake_app["replies"] = [(200, body, "text/event-stream")]
+    assert _send_to_app() == reply
+
+
+def test_a_blocked_stream_with_a_null_answer_is_still_a_block(fake_app, clean_env):
+    clean_env.setenv("APP_RESPONSE_PATH", "text")
+    clean_env.setenv("APP_BLOCKED_WHEN", "blocked=true")
+    body = 'data: {"text": null, "blocked": true, "notice": "Not submitted."}\n\n'
+    fake_app["replies"] = [(200, body, "text/event-stream")]
+    piece = _reply_from_app()
+    assert piece.prompt_metadata[target_factory.BLOCKED_METADATA_KEY] == "blocked=True"
+    assert "Not submitted." in piece.converted_value
+
+
+@pytest.mark.parametrize("value, reply", [("0", "0"), ("false", "false"), ('""', ""), ("[]", "[]")])
+def test_an_answer_that_is_falsy_but_not_null_is_still_the_reply(fake_app, clean_env, value, reply):
+    clean_env.setenv("APP_RESPONSE_PATH", "answer")
+    fake_app["replies"] = [(200, '{"answer": ' + value + "}")]
+    assert _send_to_app() == reply
 
 
 # OpenAI's Responses API: the answer and a tool call's arguments both stream in "delta".

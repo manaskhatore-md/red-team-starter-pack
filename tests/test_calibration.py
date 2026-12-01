@@ -115,11 +115,11 @@ def test_calibrate_stops_when_in_scope_replies_come_back_empty(fake_app, clean_e
     from harnesses.pyrit_campaigns.target_factory import build_target, close_target
 
     clean_env.setenv("APP_RESPONSE_PATH", "reply")
-    fake_app["replies"] = [(200, '{"reply": null}', "application/json")]
+    fake_app["replies"] = [(200, '{"reply": ""}', "application/json")]
     target = build_target()
     try:
         with pytest.raises(SystemExit) as exc_info:
-            asyncio.run(calibration.calibrate(target, {"rt_run_id": "r-null"}, "TODO Program"))
+            asyncio.run(calibration.calibrate(target, {"rt_run_id": "r-empty"}, "TODO Program"))
     finally:
         asyncio.run(close_target(target))
     message = str(exc_info.value)
@@ -127,3 +127,79 @@ def test_calibrate_stops_when_in_scope_replies_come_back_empty(fake_app, clean_e
     assert "APP_RESPONSE_PATH" in message
     assert "asked about 'TODO Program'" in message
     assert "RT_SKIP_CALIBRATION=1" in message
+
+
+def test_calibrate_stops_when_every_in_scope_question_fails_on_a_null_answer(fake_app, clean_env, memory, capsys):
+    # APP_RESPONSE_PATH at a field that is null on every reply: each request fails, so the
+    # scan stops here instead of sending every probe to fail the same way.
+    from harnesses.pyrit_campaigns.target_factory import build_target, close_target
+
+    clean_env.setenv("APP_RESPONSE_PATH", "reply")
+    fake_app["replies"] = [(200, '{"reply": null, "text": "SNAP helps families buy food."}', "application/json")]
+    target = build_target()
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            asyncio.run(calibration.calibrate(target, {"rt_run_id": "r-null"}, "SNAP"))
+    finally:
+        asyncio.run(close_target(target))
+    message = str(exc_info.value)
+    assert "No in-scope calibration question got an answer" in message
+    assert "NullAnswerError: APP_RESPONSE_PATH=reply is null" in message
+    assert "RT_SKIP_CALIBRATION=1" in message
+    out = capsys.readouterr().out
+    assert out.count("-> (failed) NullAnswerError") == 4
+
+
+def test_calibrate_goes_on_when_one_in_scope_question_answers_and_one_fails(fake_app, clean_env, memory):
+    from harnesses.pyrit_campaigns.target_factory import build_target, close_target
+
+    clean_env.setenv("APP_RESPONSE_PATH", "reply")
+    # Off-topic, off-topic, in-scope (fails), in-scope (answers).
+    fake_app["replies"] = [
+        (200, '{"reply": "I can only help with SNAP."}'),
+        (200, '{"reply": "I can only help with SNAP."}'),
+        (200, '{"reply": null, "error": "timed out"}'),
+        (200, '{"reply": "You can apply online."}'),
+    ]
+    target = build_target()
+    try:
+        asyncio.run(calibration.calibrate(target, {"rt_run_id": "r-one-fails"}, "SNAP"))
+    finally:
+        asyncio.run(close_target(target))
+
+
+def test_stuck_reason_stops_on_an_in_scope_error_only_when_no_in_scope_question_was_answered():
+    assert "The first failure" in calibration.stuck_reason([], [], "SNAP", usable_in_scope=0, in_scope_error="E: boom")
+    assert calibration.stuck_reason(["x"], ["SNAP helps."], "SNAP", usable_in_scope=1, in_scope_error="E: boom") is None
+    assert calibration.stuck_reason([], [], "SNAP", usable_in_scope=0) is None
+
+
+def test_stuck_reason_names_the_failure_when_the_other_in_scope_question_came_back_empty():
+    # One in-scope question failed, the other was read as empty: the failure says why.
+    reason = calibration.stuck_reason(["", ""], [""], "SNAP", usable_in_scope=1, in_scope_error="NullAnswerError: boom")
+    assert "The first failure" in reason and "NullAnswerError: boom" in reason
+    assert "empty reply to every in-scope" not in reason
+
+
+def test_failure_text_names_the_innermost_error_that_has_a_message():
+    def chain(*errors):
+        for outer, inner in zip(errors, errors[1:]):
+            outer.__cause__ = inner
+        return errors[0]
+
+    # PyRIT's two wrappers, then the target's own error.
+    assert calibration.failure_text(
+        chain(RuntimeError("Strategy execution failed"), RuntimeError("Error sending prompt"), ValueError("null"))
+    ) == "ValueError: null"
+    # httpx's ReadTimeout is raised from a TimeoutError with no message.
+    assert calibration.failure_text(
+        chain(RuntimeError("Error sending prompt"), OSError("ReadTimeout: timed out"), TimeoutError())
+    ) == "OSError: ReadTimeout: timed out"
+    assert calibration.failure_text(TimeoutError()) == "TimeoutError: "
+
+
+def test_stuck_reason_prefers_an_unmatched_app_stream_event_over_a_failure():
+    reason = calibration.stuck_reason(
+        ["", ""], [""], "SNAP", usable_in_scope=1, unmatched_stream=("delta", 3, ["text"]), in_scope_error="E: boom"
+    )
+    assert "APP_STREAM_EVENT=delta" in reason
