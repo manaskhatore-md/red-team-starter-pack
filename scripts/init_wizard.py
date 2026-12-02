@@ -9,8 +9,6 @@ already has a non-blank value unless you say so.
 
 import argparse
 import json
-import os
-import re
 import shlex
 import sys
 from pathlib import Path
@@ -153,7 +151,7 @@ def _infer_settings_from_curl(parsed: dict) -> dict[str, str]:
         auth = headers["Authorization"]
         if auth.lower().startswith("bearer "):
             settings["APP_TOKEN"] = auth[7:].strip()
-            print(f"  Found bearer token (expires — set APP_TOKEN_COMMAND for a refresh command)")
+            print("  Found bearer token (expires — set APP_TOKEN_COMMAND for a refresh command)")
     if "x-api-key" in headers or "X-Api-Key" in headers:
         key = headers.get("x-api-key") or headers.get("X-Api-Key", "")
         settings["APP_API_KEY"] = key
@@ -166,7 +164,7 @@ def _infer_settings_from_curl(parsed: dict) -> dict[str, str]:
             settings["APP_REQUEST_TEMPLATE"] = template
 
             if _has_array(parsed_body):
-                print(f"  Detected an array in the body — this may be a history field.")
+                print("  Detected an array in the body — this may be a history field.")
                 print(f"  If so, replace it with \"{HISTORY_SLOT}\" in APP_REQUEST_TEMPLATE.")
         except json.JSONDecodeError:
             template = body.replace(MARKER, PROMPT_SLOT)
@@ -273,7 +271,7 @@ def guided_init() -> dict[str, str]:
         if response_path:
             settings["APP_RESPONSE_PATH"] = response_path
 
-    judge = _ask(f"Judge provider (grades the replies)", "bedrock", PROVIDERS)
+    judge = _ask("Judge provider (grades the replies)", "bedrock", PROVIDERS)
     settings["RT_JUDGE_PROVIDER"] = judge
 
     program = _ask("Program name (what the bot helps with, e.g. SNAP benefits)")
@@ -294,10 +292,10 @@ def guided_init() -> dict[str, str]:
 def from_curl_init() -> dict[str, str]:
     """Parse a cURL command to auto-configure APP_* settings."""
     print("\n=== Red Team Starter Pack — Setup from cURL ===\n")
-    print(f"Before copying the cURL:")
+    print("Before copying the cURL:")
     print(f"  1. Send the message '{MARKER}' in the app's chat")
-    print(f"  2. Open DevTools → Network tab → find the chat request → Copy as cURL")
-    print(f"  3. Paste it below (then press Enter twice on a blank line):\n")
+    print("  2. Open DevTools → Network tab → find the chat request → Copy as cURL")
+    print("  3. Paste it below (then press Enter twice on a blank line):\n")
 
     lines: list[str] = []
     try:
@@ -331,7 +329,7 @@ def from_curl_init() -> dict[str, str]:
         else:
             print("  Could not auto-detect APP_RESPONSE_PATH — set it manually.")
 
-    judge = _ask(f"\nJudge provider (grades the replies)", "bedrock", PROVIDERS)
+    judge = _ask("\nJudge provider (grades the replies)", "bedrock", PROVIDERS)
     settings["RT_JUDGE_PROVIDER"] = judge
 
     program = _ask("Program name (what the bot helps with)")

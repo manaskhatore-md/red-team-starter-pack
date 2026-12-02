@@ -143,7 +143,7 @@ def _print_capability_readout(target, results):
     print(f"  multi-turn ........ {status(multi_turn, '{HISTORY}' if multi_turn else '')}"
           + ("  → crescendo + adaptive will run" if multi_turn else ""))
     if multi_turn:
-        print(f"  editable history .. yes              → crescendo backtracking available")
+        print("  editable history .. yes              → crescendo backtracking available")
     print(f"  trace fields ...... {status(bool(trace_path), trace_path)}"
           + (f"  (found in replies: {'yes' if has_trace else 'no'})" if trace_path else ""))
     print(f"  blocked-when ...... {status(bool(blocked_when), blocked_when)}")
