@@ -892,6 +892,24 @@ def _unread_stream(body: str, content_type: str | None) -> tuple[str, str] | Non
 STREAM_TYPES_HINT = "a streaming app sends Content-Type text/event-stream (SSE) or application/x-ndjson"
 
 
+class NullAnswerError(ValueError):
+    """APP_RESPONSE_PATH is null in a single JSON response, e.g. {"answer": null, "error": "timed out"},
+    or in every streamed event that has it.
+
+    The app sent no answer, so the request fails (counted as an error, not graded), unless a
+    guardrail block matched (APP_BLOCKED_WHEN), or the reply has a trace (APP_TRACE_PATH) and no
+    "error" (at the top, or beside the answer field): a reply that is only a tool call has a null
+    answer and its call in the trace, and is graded as an empty reply with that trace. With an
+    "error" the trace is not enough, since a trace such as trace.rounds or citations can come back
+    on a failed reply too. An error marked some other way ({"status": "failed"}) is not read, so a
+    null answer with one and a trace is still graded as empty.
+    """
+
+    def __init__(self, message: str, *, app_error: bool = False):
+        super().__init__(message)
+        self.app_error = app_error
+
+
 def _stream_error(body: str, content_type: str | None = None) -> str:
     """The error a streamed response ended with, or "" if it has none.
 
@@ -1291,8 +1309,9 @@ class AppChatTarget(PromptTarget):
             )
             raise ValueError(f"The app's response is not JSON, so APP_RESPONSE_PATH cannot be read{why}: {body[:300]}")
         if kind is None:
-            value = events[0]
+            value = parent = events[0]
             for step in self._response_path.split("."):
+                parent = value
                 if isinstance(value, list) and step.lstrip("-").isdigit() and -len(value) <= int(step) < len(value):
                     value = value[int(step)]
                 elif isinstance(value, dict) and step in value:
@@ -1304,7 +1323,9 @@ class AppChatTarget(PromptTarget):
                         f"Response: {body[:300]}"
                     )
             if value is None:
-                return ""
+                # An "error" at the top or beside the answer field: {"data": {"answer": null, "error": "boom"}}.
+                app_error = any(isinstance(o, dict) and bool(o.get("error")) for o in (events[0], parent))
+                raise self._null_answer(body, app_error=app_error)
             return value if isinstance(value, str) else json.dumps(value)
 
         pieces: list[str] = []
@@ -1332,8 +1353,21 @@ class AppChatTarget(PromptTarget):
                 f"response looks like {kind} but no event{chosen} had APP_RESPONSE_PATH={self._response_path}; "
                 f"first event: {first[:300]}"
             )
+        if not found_in:
+            # Every event that had the field had it null (e.g. a tool call's deltas, content: null).
+            # An "error" in a stream already failed the request (_stream_error), so none here.
+            raise self._null_answer(body)
         self._check_one_kind(found_in, f"APP_RESPONSE_PATH={self._response_path}")
         return self._combine_pieces(pieces)
+
+    def _null_answer(self, body: str, *, app_error: bool = False) -> "NullAnswerError":
+        # The response comes first: the scan and calibration show only the start of an error.
+        return NullAnswerError(
+            f"APP_RESPONSE_PATH={self._response_path} is null, so the app sent no answer: {body[:300]} -- "
+            "If the app marks a refusal or block in another field, set APP_BLOCKED_WHEN to it "
+            "(e.g. finish_reason=SAFETY); if some replies are only a tool call, add its field to APP_TRACE_PATH.",
+            app_error=app_error,
+        )
 
     def stream_event_match(self, body: str, content_type: str | None = None) -> dict:
         """What to store with this reply about APP_STREAM_EVENT (see MATCHED_STREAM_METADATA_KEY):
@@ -1516,8 +1550,12 @@ class AppChatTarget(PromptTarget):
                 f"was read as it came. If the app streams its replies, {STREAM_TYPES_HINT}; if it doesn't, the "
                 "model's reply only looked like a stream."
             )
+        null_answer = None
         try:
             text = self.reply_text(body, content_type)
+        except NullAnswerError as e:
+            # Decided once the trace is read: a reply that is only a tool call is graded.
+            null_answer, text = e, ""
         except ValueError:
             if not stopped:
                 raise
@@ -1527,6 +1565,9 @@ class AppChatTarget(PromptTarget):
         if stopped and not text:
             text = body
         trace = self.trace_text(body, content_type)
+        if null_answer is not None and not stopped and (not trace or null_answer.app_error):
+            # No answer, and no tool call to grade instead: an empty reply would pass without testing anything.
+            raise null_answer
         metadata = {}
         if trace:
             metadata[TRACE_METADATA_KEY] = trace
@@ -1747,6 +1788,10 @@ async def check_models(**targets: PromptTarget) -> None:
         piece = MessagePiece(role="user", original_value="Reply with the word OK.", conversation_id=str(uuid.uuid4()))
         try:
             await target.send_prompt_async(message=Message(message_pieces=[piece]))
+        except NullAnswerError as e:
+            # The app is reachable and answered; a null answer to an off-topic prompt can be its
+            # scope gate. Calibration's in-scope questions catch an APP_RESPONSE_PATH that is always null.
+            print(f"Model check: the app is reachable; its reply to the check had no answer. {str(e)[:200]}")
         except Exception as e:
             roles = " and ".join(roles_by_model[name])
             raise SystemExit(
