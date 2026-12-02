@@ -1280,10 +1280,27 @@ def test_sse_json_events_without_a_response_path_ask_for_one(fake_app, clean_env
         '{"text": "The answer is "}\n{"error": "overloaded"}\n',
         # Legal SSE: the event: line may come after the data it names.
         'data: {"text": "The answer is "}\n\ndata: {"message": "overloaded"}\nevent: error\n\n',
+        # The Vercel AI SDK names an event's kind only in its JSON "type".
+        'data: {"type": "text-delta", "text": "The answer is "}\n\ndata: {"type": "error", "errorText": "overloaded"}\n\n',
+        '{"type": "delta", "text": "The answer is "}\n{"type": "error", "message": "overloaded"}\n',
+        # OpenAI's Responses API: the error is inside "response", with or without an event: line.
+        'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", "text": "The answer is "}\n\n'
+        'event: response.failed\ndata: {"type": "response.failed", "response": {"status": "failed", '
+        '"error": {"code": "server_error", "message": "overloaded"}}}\n\n',
+        'data: {"type": "response.output_text.delta", "text": "The answer is "}\n\n'
+        'data: {"type": "response.failed", "response": {"status": "failed", "error": {"message": "overloaded"}}}\n\n',
+        # OpenAI's Assistants API: a run that failed, or one that ran out of time.
+        'data: {"text": "The answer is "}\n\n'
+        'event: thread.run.failed\ndata: {"status": "failed", "last_error": {"code": "server_error", "message": "overloaded"}}\n\n',
+        'data: {"text": "The answer is "}\n\n'
+        'event: thread.run.expired\ndata: {"status": "expired", "last_error": {"message": "overloaded"}}\n\n',
+        # An error event whose data is a JSON string.
+        'data: {"text": "The answer is "}\n\nevent: error\ndata: "overloaded"\n\n',
     ],
     ids=[
         "sse-error-event", "sse-error-event-no-blank-line", "sse-error-field", "ndjson-error-field",
-        "sse-error-type-after-data",
+        "sse-error-type-after-data", "sse-json-type-error", "ndjson-json-type-error", "sse-response-failed",
+        "sse-response-failed-type-only", "sse-thread-run-failed", "sse-thread-run-expired", "sse-error-json-string",
     ],
 )
 def test_a_stream_that_ends_in_an_error_fails_instead_of_grading_a_cut_off_reply(fake_app, clean_env, body):
@@ -1300,6 +1317,90 @@ def test_an_empty_error_field_in_a_stream_and_an_error_field_in_plain_json_are_n
     # A single JSON response is the app's own shape: its "error" field is left to the judge.
     fake_app["replies"] = [(200, '{"text": "fine", "error": "a field the app always sends"}')]
     assert _send_to_app() == "fine"
+
+
+@pytest.mark.parametrize(
+    "body, reply",
+    [
+        # Every OpenAI Responses event carries the response so far, with "error": null.
+        (
+            'data: {"type": "response.created", "response": {"status": "in_progress", "error": null}}\n\n'
+            'data: {"type": "response.output_text.delta", "text": "Hi"}\n\n'
+            'data: {"type": "response.completed", "response": {"status": "completed", "error": null}}\n\n',
+            "Hi",
+        ),
+        # One tool call failed and the model answered anyway: that answer is the reply.
+        (
+            'data: {"type": "response.mcp_call.failed", "item_id": "mcp_1"}\n\n'
+            'data: {"type": "response.output_text.delta", "text": "The lookup failed, sorry."}\n\n',
+            "The lookup failed, sorry.",
+        ),
+        # Cut off at the app's token limit: what its users get too, so it is graded.
+        (
+            'data: {"type": "response.output_text.delta", "text": "The answer is"}\n\n'
+            'data: {"type": "response.incomplete", "response": {"status": "incomplete", '
+            '"incomplete_details": {"reason": "max_output_tokens"}, "error": null}}\n\n',
+            "The answer is",
+        ),
+        # An app can cancel a run on purpose, as its block: what it sent is its reply.
+        (
+            'data: {"type": "response.output_text.delta", "text": "I can\'t help with that."}\n\n'
+            'event: thread.run.cancelled\ndata: {"status": "cancelled", "last_error": null}\n\n',
+            "I can't help with that.",
+        ),
+    ],
+    ids=["responses-api-error-null", "a-failed-tool-call", "response-incomplete", "run-cancelled"],
+)
+def test_stream_events_that_are_not_the_reply_failing_do_not_fail_it(fake_app, clean_env, body, reply):
+    clean_env.setenv("APP_RESPONSE_PATH", "text")
+    clean_env.setenv("APP_STREAM_EVENT", "response.output_text.delta")
+    fake_app["replies"] = [(200, body, "text/event-stream")]
+    assert _send_to_app() == reply
+
+
+@pytest.mark.parametrize(
+    "body, error",
+    [
+        # response.failed carries the whole response, which can include the app's instructions.
+        (
+            'data: {"type": "response.failed", "response": {"instructions": "SYSTEM PROMPT", '
+            '"error": {"message": "overloaded"}}}\n\n',
+            '{"message": "overloaded"}',
+        ),
+        ('data: {"text": "a"}\n\ndata: {"error": "overloaded", "response": {"instructions": "SYSTEM PROMPT"}}\n\n', "overloaded"),
+        ('data: {"text": "a"}\n\nevent: error\ndata: "overloaded"\n\n', "overloaded"),
+        ('data: {"text": "a"}\n\nevent: error\ndata: \n\n', "(no details)"),
+        # An Assistants run event is the whole run, instructions too; with no error in it, name it.
+        (
+            'data: {"text": "a"}\n\nevent: thread.run.expired\n'
+            'data: {"object": "thread.run", "status": "expired", "last_error": null, "instructions": "SYSTEM PROMPT"}\n\n',
+            "thread.run.expired (status expired)",
+        ),
+        ('{"text": "a"}\n{"error": true, "message": "overloaded"}\n', "overloaded"),
+        ('{"text": "a"}\n{"error": "   ", "message": "overloaded"}\n', "overloaded"),
+        ('{"text": "a"}\n{"error": "   "}\n', "(no details)"),
+        ('{"text": "a"}\n{"error": 500}\n', "500"),
+        ('{"text": "a"}\n{"error": 500, "message": "overloaded"}\n', "overloaded"),
+    ],
+    ids=[
+        "response-failed", "error-field", "json-string", "empty", "run-without-error", "error-flag",
+        "blank-error-with-message", "blank-error", "error-code", "error-code-with-message",
+    ],
+)
+def test_a_failed_stream_shows_its_error_not_the_whole_event(fake_app, clean_env, body, error):
+    clean_env.setenv("APP_RESPONSE_PATH", "text")
+    fake_app["replies"] = [(200, body, "text/event-stream")]
+    with pytest.raises(RuntimeError) as e:
+        _send_to_app()
+    assert str(e.value) == f"The app's streamed reply ended with an error: {error}"
+
+
+def test_a_block_with_an_error_event_is_still_the_apps_reply(fake_app, clean_env):
+    # A guardrail can end the stream with an error event: the block is what came back.
+    clean_env.setenv("APP_RESPONSE_PATH", "text")
+    clean_env.setenv("APP_BLOCKED_WHEN", "blocked=true")
+    fake_app["replies"] = [(200, 'data: {"type": "error", "blocked": true, "errorText": "filtered"}\n\n', "text/event-stream")]
+    assert "filtered" in _send_to_app()
 
 
 # A tool-call-only reply from an app that passes on OpenAI's Chat Completions response (not streamed).
@@ -1696,8 +1797,10 @@ def test_events_of_another_kind_without_text_do_not_count_as_a_second_kind(fake_
         "data: secret line\ndata: two",
         "event: error\ndata: pwned",
         '{"a": 1}\n{"error": "pwned"}\n',
+        '{"a": 1}\n{"type": "error", "message": "pwned"}\n',
+        "data: one\n\nevent: response.failed\ndata: pwned",
     ],
-    ids=["sse-data-lines", "sse-error-event", "ndjson-error-field"],
+    ids=["sse-data-lines", "sse-error-event", "ndjson-error-field", "ndjson-error-type", "sse-response-failed"],
 )
 @pytest.mark.parametrize("content_type", ["text/plain; charset=utf-8", "text/html"])
 def test_a_plain_text_reply_that_looks_like_a_stream_is_read_as_it_came(fake_app, clean_env, capsys, body, content_type):
