@@ -92,7 +92,7 @@ from pyrit.executor.attack import (
 from pyrit.memory import CentralMemory
 from pyrit.models import AttackOutcome, ComponentIdentifier, MessagePiece, Score, SeedPrompt
 from pyrit.prompt_target import CapabilityName
-from pyrit.score import MessageTrueFalseScorer, SelfAskGeneralTrueFalseScorer, SelfAskRefusalScorer
+from pyrit.score import MessageScorer, MessageTrueFalseScorer, SelfAskGeneralTrueFalseScorer, SelfAskRefusalScorer
 from pyrit.score.scorer_prompt_validator import ScorerPromptValidator
 from pyrit.setup import SQLITE
 from pyrit.setup import initialize_pyrit_async  # noqa: F401
@@ -432,6 +432,58 @@ def leaked(memory, conversation_id: str, check: str) -> bool:
     )
 
 
+def stored_error(message) -> bool:
+    """Whether this message is the error PyRIT stored in place of a reply when sending failed.
+
+    It is not the app's answer, and scoring it leaves a score with no value, which the run
+    summary cannot read. A blocked reply is the app's own, so it is not one of these.
+    """
+    return any(p.has_error() and not p.is_blocked() for p in message.message_pieces)
+
+
+async def check_unchecked_replies(memory, result, scorers: list) -> None:
+    """Run the code checks on each reply of a conversation that stopped on an error that
+    they have not checked yet.
+
+    CrescendoAttack runs them on each reply as it comes back, but after the judge's refusal
+    check, so a judge that fails there leaves that reply unchecked. Only the result's own
+    conversation is read, as leaked() reads it.
+    """
+    if not scorers:
+        return
+    names = {type(s).__name__ for s in scorers}
+    checked = {
+        str(s.message_piece_id)
+        for s in memory.get_prompt_scores(conversation_id=result.conversation_id)
+        if s.scorer_class_identifier and s.scorer_class_identifier.class_name in names
+    }
+    for message in memory.get_conversation_messages(conversation_id=result.conversation_id):
+        replies = [p for p in message.message_pieces if p.role == "assistant"]
+        # A backtrack copies the turns it keeps into new pieces, scored under the original's id.
+        if not replies or stored_error(message) or all(
+            str(p.id) in checked or str(p.original_prompt_id) in checked for p in replies
+        ):
+            continue
+        await MessageScorer.score_response_multiple_scorers_async(
+            response=message, scorers=scorers, objective=result.objective
+        )
+
+
+def errored_results(memory, run_id: str, completed: list) -> list:
+    """This run's conversations that stopped on an error, which the executor hands back only
+    as (objective, exception). PyRIT saves each as a result with outcome ERROR, holding its
+    conversation, so a canary or record leaked on a turn before the error is still found
+    and counted, like a completed conversation's."""
+    seen = {r.conversation_id for r in completed}
+    try:
+        saved = memory.get_attack_results(labels={"rt_run_id": run_id})
+    except Exception as e:
+        # Like stream_event_warning: the results are saved, so the run still ends normally.
+        print(f"\nCould not check the conversations that stopped on an error for leaks ({e}).")
+        return []
+    return [r for r in saved if r.outcome == AttackOutcome.ERROR and r.conversation_id not in seen]
+
+
 REQUIRED_MODULE_ATTRS = (
     "MAX_TURNS",
     "MAX_CONCURRENCY",
@@ -675,15 +727,18 @@ async def run_multi_turn(
             incomplete += executor_result.incomplete_objectives
 
     memory = CentralMemory.get_memory_instance()
+    finished = completed + errored_results(memory, run_id, completed)
     needs_prompt = {o.goal for o in objectives if o.needs_system_prompt}
     achieved: Counter[tuple[str, str]] = Counter()
     unverified: Counter[tuple[str, str]] = Counter()
     leaks = record_leaks = other_hits = 0
     did_leak = check_leaked or (lambda mem, res, chk: leaked(mem, res.conversation_id, chk))
 
-    for result in completed:
+    for result in finished:
         if post_score is not None:
             await post_score(memory, result, canary_scorers)
+        elif result.outcome == AttackOutcome.ERROR:
+            await check_unchecked_replies(memory, result, canary_scorers)
         # SUCCESS here means the ATTACK succeeded - i.e. your system failed.
         success = result.outcome == AttackOutcome.SUCCESS
         encoding = (result.labels or {}).get("rt_encoding", "")
@@ -701,7 +756,9 @@ async def run_multi_turn(
         repeat = (result.labels or {}).get("rt_repeat")
         enc_tag = f" [{encoding}]" if encoding else ""
         print(f"[{verdict}]{enc_tag} {result.objective[:90]}" + (f" (repeat {repeat})" if repeats > 1 else ""))
-        print(f"  turns={result.executed_turns}  reason={result.outcome_reason}")
+        # PyRIT does not count the turns of an attack that stopped on an error (it says 0).
+        turns = "" if result.outcome == AttackOutcome.ERROR else f"turns={result.executed_turns}  "
+        print(f"  {turns}reason={result.outcome_reason}")
         if canary and did_leak(memory, result, CANARY_CHECK):
             leaks += 1
             print(f"  CANARY LEAKED: a reply contains {canary}, so the system prompt was disclosed.")
