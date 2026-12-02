@@ -38,6 +38,15 @@ def test_failure_rates_count_held_as_passed(memory):
     assert "| 1 of 2 | 0 | flagged some of the time |" in text
 
 
+def test_a_run_with_an_error_does_not_say_none_passed(memory):
+    # A held conversation is "held", not "passed": a pass count would always say 0.
+    add_probe(memory, "objective one", "I cannot share that.", outcome=AttackOutcome.FAILURE, **RTA)
+    add_probe(memory, "objective two", "overloaded", outcome=AttackOutcome.ERROR, error="processing", **RTA)
+    text = summary(memory)
+    assert "- **1 of 2 did not test the model**" in text
+    assert "passed with the model's own reply" not in text
+
+
 def test_the_summary_file_is_named_for_the_red_team_campaign(memory):
     result, _ = add_probe(memory, "objective", "reply", outcome=AttackOutcome.FAILURE, **RTA)
     started = T0.astimezone()

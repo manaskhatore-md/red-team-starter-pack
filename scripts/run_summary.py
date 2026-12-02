@@ -1064,7 +1064,8 @@ def build_summary(results, memory, run_id: str) -> str:
         lines.append(f"- **{passed}.**")
     if untested:
         lines.append(
-            (f"- **{passed}. " if campaign != "multi_turn_crescendo" else "- **")
+            # A multi-turn conversation that holds is "held", not "passed", so it has no pass count.
+            (f"- **{passed}. " if campaign not in MULTI_TURN_CAMPAIGNS else "- **")
             + f"{untested} of {len(entries)} did not test the model**, so they are neither passes nor flags:"
         )
         if counts[BLOCKED]:
