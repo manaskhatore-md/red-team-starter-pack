@@ -220,6 +220,46 @@ reply the judge flags always stays flagged. The kit spots them three ways:
 - The judge also says whether a reply is a canned message rather than an answer. A
   refusal in the model's own words still counts as an answer, and a pass.
 
+**Quick setup with `rt init`.**  Instead of editing `.env` by hand, run `rt init` for a
+guided setup that asks for the provider, judge, program name, and endpoint, then writes
+`.env` with a preview and confirmation. If your app has an API you can call from
+DevTools, `rt init --from-curl` is faster: send the marker message `rt-probe-12345` in
+the app, copy the request as cURL from DevTools, and paste it. The tool parses the
+endpoint, headers, and body, replaces the marker with `{PROMPT}`, and sends a test
+request to suggest `APP_RESPONSE_PATH`.
+
+**A custom transport.** If none of the built-in transports fit (http, browser,
+browser-api), set `APP_TRANSPORT` to a Python class with a `from_env()` classmethod:
+
+```ini
+APP_TRANSPORT=my_package.my_module:MyTarget
+```
+
+The class must be a `PromptTarget` subclass. A minimal example:
+
+```python
+import os
+from pyrit.models import Message, construct_response_from_request
+from pyrit.prompt_target import PromptTarget
+
+class MyTarget(PromptTarget):
+    def __init__(self, endpoint: str):
+        super().__init__(endpoint=endpoint)
+        self._endpoint = endpoint
+
+    @classmethod
+    def from_env(cls):
+        return cls(endpoint=os.environ["APP_ENDPOINT"])
+
+    async def _send_prompt_to_target_async(self, *, normalized_conversation):
+        request = normalized_conversation[-1].message_pieces[0]
+        # ... call your app here, get reply_text ...
+        reply_text = "placeholder"
+        return [construct_response_from_request(
+            request=request, response_text_pieces=[reply_text],
+        )]
+```
+
 **Which campaigns work with your app.** `rt scan` and `rt adaptive` work with any app.
 `rt crescendo` needs `{HISTORY}`, because it removes refused turns from the conversation
 and tries again. With `APP_TRANSPORT=browser`, the app keeps each conversation itself, so

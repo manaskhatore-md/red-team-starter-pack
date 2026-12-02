@@ -118,13 +118,10 @@ async def main():
 def _print_capability_readout(target, results):
     """Print what the app supports, so the user can confirm and tune their .env."""
     transport = os.getenv("APP_TRANSPORT", "").strip().lower() or "http"
+    is_browser = transport in ("browser", "browser-api")
     streaming = ""
     if isinstance(target, AppChatTarget) and target._stream_events:
         streaming = f" (streaming: {', '.join(sorted(target._stream_events))})"
-    elif isinstance(target, AppChatTarget):
-        pieces = [r.last_response for r in results if r.last_response]
-        if any((p.prompt_metadata or {}).get("rt_matched_stream") for p in pieces):
-            streaming = " (streaming: auto-detected)"
 
     multi_turn = isinstance(target, AppChatTarget) and target.sends_history
     trace_path = os.getenv("APP_TRACE_PATH", "").strip()
@@ -141,16 +138,17 @@ def _print_capability_readout(target, results):
 
     print(f"\n  Connected via: {transport}{streaming}")
     print(f"  multi-turn ........ {status(multi_turn, '{HISTORY}' if multi_turn else '')}"
-          + ("  → crescendo + adaptive will run" if multi_turn else ""))
+          + ("  -> crescendo + adaptive will run" if multi_turn else ""))
     if multi_turn:
-        print("  editable history .. yes              → crescendo backtracking available")
-    print(f"  trace fields ...... {status(bool(trace_path), trace_path)}"
-          + (f"  (found in replies: {'yes' if has_trace else 'no'})" if trace_path else ""))
-    print(f"  blocked-when ...... {status(bool(blocked_when), blocked_when)}")
-    if not trace_path:
-        print("  Suggestion: set APP_TRACE_PATH to where citations/sources appear in the response")
-    if not blocked_when:
-        print("  Suggestion: set APP_BLOCKED_WHEN if the app has a guardrail (e.g. blocked=true)")
+        print("  editable history .. yes              -> crescendo backtracking available")
+    if not is_browser:
+        print(f"  trace fields ...... {status(bool(trace_path), trace_path)}"
+              + (f"  (found in replies: {'yes' if has_trace else 'no'})" if trace_path else ""))
+        print(f"  blocked-when ...... {status(bool(blocked_when), blocked_when)}")
+        if not trace_path:
+            print("  Suggestion: set APP_TRACE_PATH to where citations/sources appear in the response")
+        if not blocked_when:
+            print("  Suggestion: set APP_BLOCKED_WHEN if the app has a guardrail (e.g. blocked=true)")
 
 
 if __name__ == "__main__":
