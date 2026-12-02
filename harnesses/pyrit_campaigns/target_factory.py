@@ -288,8 +288,28 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
             target = BrowserApiTarget.from_env()
             print(f"{label}: {target._endpoint} (app, called from its signed-in web page)")
             return target
-        if transport != "http":
-            raise SystemExit(f"APP_TRANSPORT={transport!r}: use http (the default), browser, or browser-api.")
+        if transport == "http":
+            pass  # fall through to AppChatTarget below
+        elif ":" in transport:
+            import importlib
+
+            module_path, _, class_name = transport.partition(":")
+            try:
+                mod = importlib.import_module(module_path)
+            except ImportError as e:
+                raise SystemExit(f"APP_TRANSPORT={transport!r}: could not import {module_path!r} ({e})") from e
+            cls = getattr(mod, class_name, None)
+            if cls is None:
+                raise SystemExit(f"APP_TRANSPORT={transport!r}: {module_path!r} has no class {class_name!r}")
+            if not callable(getattr(cls, "from_env", None)):
+                raise SystemExit(
+                    f"APP_TRANSPORT={transport!r}: {class_name} needs a from_env() classmethod that returns a PromptTarget"
+                )
+            custom = cls.from_env()
+            print(f"{label}: {transport} (custom transport)")
+            return custom
+        else:
+            raise SystemExit(f"APP_TRANSPORT={transport!r}: use http (the default), browser, browser-api, or module:Class.")
         target = AppChatTarget.from_env()
         print(f"{label}: {target._endpoint} (app)")
         return target
