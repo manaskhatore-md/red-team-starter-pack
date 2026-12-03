@@ -910,27 +910,78 @@ class NullAnswerError(ValueError):
         self.app_error = app_error
 
 
+# Stream event kinds that mean the whole reply failed: "error" (OpenAI's and Anthropic's
+# streams, the Vercel AI SDK's {"type": "error", "errorText": ...}), OpenAI's Responses API
+# response.failed, and its Assistants API's run that failed or ran out of time. Named exactly,
+# not "anything ending in .failed": response.mcp_call.failed is one tool call failing, and the
+# model can still answer after it. Not here either: response.incomplete, since a reply cut off
+# at the app's token limit is what its users get too; and thread.run.cancelled, since an app
+# can cancel a run on purpose, as its block (set APP_BLOCKED_WHEN for that).
+STREAM_ERROR_KINDS = frozenset({"error", "response.failed", "thread.run.failed", "thread.run.expired"})
+
+
+def _error_detail(payload, kind: str = "") -> str:
+    """The error a failed stream event carries, for the request's error message: its error
+    field where the API puts one (OpenAI's response.failed nests it in "response"). Without
+    one, the event's kind and status, not the whole event: a failed run's or response's
+    event holds the whole run, the app's instructions with it."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return payload.strip() or "(no details)"
+    if isinstance(payload, str):
+        return payload.strip() or "(no details)"
+    if not isinstance(payload, dict):
+        return json.dumps(payload)
+    nested = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+    values = (
+        payload.get("error"),
+        nested.get("error"),
+        payload.get("last_error"),
+        payload.get("errorText"),
+        payload.get("message"),
+    )
+    # {"error": true, "message": "overloaded"}: the flag says nothing, the message does. A blank
+    # string says nothing either, and a bare code ({"error": 500}) only if nothing says more.
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, (dict, list)) and value:
+            return json.dumps(value)
+    for value in values:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+    status = payload.get("status") or nested.get("status")
+    named = " ".join(str(x) for x in (kind or payload.get("type"), status and f"(status {status})") if x)
+    return named or "(no details)"
+
+
 def _stream_error(body: str, content_type: str | None = None) -> str:
     """The error a streamed response ended with, or "" if it has none.
 
     A stream can start a reply and then fail (the model was overloaded, the connection
     to it dropped). What arrived before the error is a cut-off reply, so it must not be
-    graded as the app's answer. Counts as an error: an SSE event of type "error", or a
-    streamed JSON event with a non-empty top-level "error" field. A single JSON response
-    is left alone, since its "error" field (if any) is the app's own business.
+    graded as the app's answer. Counts as an error: a stream event whose kind (its SSE
+    event: name, or its JSON "type") is in STREAM_ERROR_KINDS, or a streamed JSON event
+    with a non-empty top-level "error" field. A single JSON response is left alone, since
+    its "error" field (if any) is the app's own business.
     """
-    formats = _body_formats(content_type)
-    sse = _sse_events(body) if formats is None or "sse" in formats else None
-    if sse is not None:
-        for event_type, payload in sse:
-            if event_type == "error":
-                return payload.strip() or "(no details)"
-    kind, events = _parse_response_events(body, content_type)
+    kind, labeled = _labeled_events(body, content_type)
+    if kind == "SSE":
+        # Read raw too: an error event's data need not be JSON ("event: error", "data: overloaded").
+        for event_type, payload in _sse_events(body) or []:
+            if event_type in STREAM_ERROR_KINDS:
+                return _error_detail(payload, event_type)
     if kind is None:
         return ""
-    for event in events:
-        if isinstance(event, dict) and event.get("error"):
-            return json.dumps(event)
+    for sse_type, event_kind, event in labeled:
+        names = {sse_type, event_kind}
+        if isinstance(event, dict) and isinstance(event.get("type"), str):
+            names.add(event["type"])
+        failed = sorted(names & STREAM_ERROR_KINDS)
+        if failed or (isinstance(event, dict) and event.get("error")):
+            return _error_detail(event, failed[0] if failed else "")
     return ""
 
 

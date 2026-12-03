@@ -184,7 +184,9 @@ To see what the app's page sends: **Inspect**, **Network**, send a message, open
 up automatically; `APP_RESPONSE_PATH` names the field in each event. If the app streams
 tool calls or reasoning alongside the answer, set `APP_STREAM_EVENT` to the event type
 that carries the answer, e.g. `response.output_text.delta`. When it's needed and not set,
-the request fails with an error that names the event types it found.
+the request fails with an error that names the event types it found. A stream that ends in
+an error (an `error` event, OpenAI's `response.failed`, or an `"error"` field in an event)
+counts as an error, not as a reply, since the text before it is cut off.
 
 **A token that expires.** Set `APP_TOKEN_COMMAND` to a command that prints a fresh bearer
 token and nothing else, e.g. `python C:/tokens/get_app_token.py`. The kit runs it at the

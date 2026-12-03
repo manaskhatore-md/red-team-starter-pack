@@ -82,6 +82,7 @@ from harnesses.pyrit_campaigns.multi_turn_crescendo import (
     parse_args,
     run_multi_turn,
     show_judge_prompt,
+    stored_error,
 )
 from harnesses.pyrit_campaigns.profiles import get_profile
 from harnesses.pyrit_campaigns.system_prompt import load_app_prompt, load_system_prompt  # noqa: F401
@@ -113,6 +114,9 @@ async def score_every_turn(memory, result, scorers: list) -> None:
     if not scorers:
         return
     for message in full_conversation_messages(memory, result):
+        # A conversation that stopped on an error ends with the error PyRIT stored in place of a reply.
+        if stored_error(message):
+            continue
         if any(piece.role == "assistant" for piece in message.message_pieces):
             await MessageScorer.score_response_multiple_scorers_async(
                 response=message, scorers=scorers, objective=result.objective
