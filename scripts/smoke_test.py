@@ -118,7 +118,7 @@ async def main():
 def _print_capability_readout(target, results):
     """Print what the app supports, so the user can confirm and tune their .env."""
     transport = os.getenv("APP_TRANSPORT", "").strip().lower() or "http"
-    is_browser = transport in ("browser", "browser-api")
+    is_browser = transport == "browser"
     streaming = ""
     if isinstance(target, AppChatTarget) and target._stream_events:
         streaming = f" (streaming: {', '.join(sorted(target._stream_events))})"
