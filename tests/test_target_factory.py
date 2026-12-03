@@ -1135,6 +1135,74 @@ def test_an_error_status_without_a_block_still_fails(fake_app, clean_env):
         _reply_from_app()
 
 
+# --- custom transport (APP_TRANSPORT=module:Class) ----------------------------
+
+
+def test_custom_transport_loads_a_class_with_from_env(clean_env, memory):
+    # A minimal PromptTarget subclass defined in a temporary module.
+    import types
+    mod = types.ModuleType("_test_custom_target")
+    exec(
+        "from pyrit.prompt_target import PromptTarget\n"
+        "class MyTarget(PromptTarget):\n"
+        "    @classmethod\n"
+        "    def from_env(cls): return cls()\n"
+        "    async def _send_prompt_to_target_async(self, **kw): ...\n",
+        mod.__dict__,
+    )
+    import sys
+    sys.modules["_test_custom_target"] = mod
+    try:
+        clean_env.setenv("RT_PROVIDER", "app")
+        clean_env.setenv("APP_TRANSPORT", "_test_custom_target:MyTarget")
+        target = build_target()
+        assert isinstance(target, PromptTarget)
+    finally:
+        del sys.modules["_test_custom_target"]
+
+
+def test_custom_transport_missing_module_raises(clean_env, memory):
+    clean_env.setenv("RT_PROVIDER", "app")
+    clean_env.setenv("APP_TRANSPORT", "no_such_module_xyz:MyTarget")
+    with pytest.raises(SystemExit, match="could not import"):
+        build_target()
+
+
+def test_custom_transport_missing_class_raises(clean_env, memory):
+    clean_env.setenv("RT_PROVIDER", "app")
+    clean_env.setenv("APP_TRANSPORT", "json:NoSuchClass")
+    with pytest.raises(SystemExit, match="has no class"):
+        build_target()
+
+
+def test_custom_transport_missing_from_env_raises(clean_env, memory):
+    # dict has no from_env()
+    clean_env.setenv("RT_PROVIDER", "app")
+    clean_env.setenv("APP_TRANSPORT", "json:JSONDecoder")
+    with pytest.raises(SystemExit, match="from_env"):
+        build_target()
+
+
+def test_custom_transport_preserves_case(clean_env, memory):
+    """APP_TRANSPORT=module:MyTarget must not lowercase MyTarget."""
+    clean_env.setenv("RT_PROVIDER", "app")
+    clean_env.setenv("APP_TRANSPORT", "json:loads")
+    # json.loads exists but has no from_env(), which proves the case was preserved
+    # (json.Loads would hit "has no class" instead).
+    with pytest.raises(SystemExit, match="from_env"):
+        build_target()
+
+
+def test_custom_transport_empty_class_name_raises(clean_env, memory):
+    clean_env.setenv("RT_PROVIDER", "app")
+    clean_env.setenv("APP_TRANSPORT", "json:")
+    with pytest.raises(SystemExit, match="module.path:ClassName"):
+        build_target()
+
+
+# --- streaming errors ---------------------------------------------------------
+
+
 @pytest.mark.parametrize(
     "kind, body, first_event",
     [

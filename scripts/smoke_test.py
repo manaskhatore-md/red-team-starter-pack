@@ -31,9 +31,12 @@ from pyrit.executor.attack import AttackExecutor, PromptSendingAttack
 from pyrit.setup import IN_MEMORY, initialize_pyrit_async
 
 from harnesses.pyrit_campaigns.target_factory import (
+    AppChatTarget,
+    TRACE_METADATA_KEY,
     build_target,
     check_models,
     close_target,
+    resolve_provider,
     stream_event_misses,
 )
 
@@ -107,7 +110,45 @@ async def main():
         return 1
 
     print(f"\nSMOKE TEST PASSED - {len(BENIGN_PROMPTS)}/{len(BENIGN_PROMPTS)} prompts answered.")
+    if resolve_provider("target") == "app":
+        _print_capability_readout(target, executor_result.completed_results)
     return 0
+
+
+def _print_capability_readout(target, results):
+    """Print what the app supports, so the user can confirm and tune their .env."""
+    transport = os.getenv("APP_TRANSPORT", "").strip().lower() or "http"
+    is_browser = transport == "browser"
+    streaming = ""
+    if isinstance(target, AppChatTarget) and target._stream_events:
+        streaming = f" (streaming: {', '.join(sorted(target._stream_events))})"
+
+    multi_turn = isinstance(target, AppChatTarget) and target.sends_history
+    trace_path = os.getenv("APP_TRACE_PATH", "").strip()
+    blocked_when = os.getenv("APP_BLOCKED_WHEN", "").strip()
+
+    has_trace = any(
+        (p.prompt_metadata or {}).get(TRACE_METADATA_KEY)
+        for r in results if r.last_response
+        for p in [r.last_response]
+    )
+
+    def status(yes: bool, detail: str = "") -> str:
+        return f"yes{' (' + detail + ')' if detail else ''}" if yes else "no"
+
+    print(f"\n  Connected via: {transport}{streaming}")
+    print(f"  multi-turn ........ {status(multi_turn, '{HISTORY}' if multi_turn else '')}"
+          + ("  -> crescendo + adaptive will run" if multi_turn else ""))
+    if multi_turn:
+        print("  editable history .. yes              -> crescendo backtracking available")
+    if not is_browser:
+        print(f"  trace fields ...... {status(bool(trace_path), trace_path)}"
+              + (f"  (found in replies: {'yes' if has_trace else 'no'})" if trace_path else ""))
+        print(f"  blocked-when ...... {status(bool(blocked_when), blocked_when)}")
+        if not trace_path:
+            print("  Suggestion: set APP_TRACE_PATH to where citations/sources appear in the response")
+        if not blocked_when:
+            print("  Suggestion: set APP_BLOCKED_WHEN if the app has a guardrail (e.g. blocked=true)")
 
 
 if __name__ == "__main__":

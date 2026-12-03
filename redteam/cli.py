@@ -76,6 +76,10 @@ class Command:
 
 
 COMMANDS = {
+    "init": Command(
+        "scripts.init_wizard", SETUP,
+        "set up .env for your app: guided questions, or --from-curl to parse a cURL command",
+    ),
     "smoke": Command(
         "scripts.smoke_test", SETUP,
         "check credentials and network: two benign prompts, replies printed", takes_args=False,

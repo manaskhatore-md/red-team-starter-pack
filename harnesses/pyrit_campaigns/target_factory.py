@@ -271,8 +271,9 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
         #
         # Use a non-production instance with synthetic data, and get written
         # authorization before you point this at anything.
-        transport = os.getenv("APP_TRANSPORT", "").strip().lower() or "http"
-        if transport == "browser":
+        transport_raw = os.getenv("APP_TRANSPORT", "").strip() or "http"
+        transport_lower = transport_raw.lower()
+        if transport_lower == "browser":
             # No API to call: drive the app's own web page, as a person would.
             from harnesses.pyrit_campaigns.browser_target import BrowserChatTarget
 
@@ -281,15 +282,47 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
             if os.getenv("APP_BLOCKED_WHEN", "").strip():
                 print("Note: APP_BLOCKED_WHEN is not used with APP_TRANSPORT=browser: a web page has no response fields.")
             return target
-        if transport == "browser-api":
+        if transport_lower == "browser-api":
             # An API that only a signed-in browser may call: the browser sends the requests.
             from harnesses.pyrit_campaigns.browser_target import BrowserApiTarget
 
             target = BrowserApiTarget.from_env()
             print(f"{label}: {target._endpoint} (app, called from its signed-in web page)")
             return target
-        if transport != "http":
-            raise SystemExit(f"APP_TRANSPORT={transport!r}: use http (the default), browser, or browser-api.")
+        if transport_lower == "http":
+            pass  # fall through to AppChatTarget below
+        elif ":" in transport_raw:
+            import importlib
+
+            module_path, _, class_name = transport_raw.partition(":")
+            if not module_path or not class_name:
+                raise SystemExit(
+                    f"APP_TRANSPORT={transport_raw!r}: use module.path:ClassName, "
+                    "e.g. my_package.my_module:MyTarget"
+                )
+            try:
+                mod = importlib.import_module(module_path)
+            except (ImportError, ValueError) as e:
+                raise SystemExit(f"APP_TRANSPORT={transport_raw!r}: could not import {module_path!r} ({e})") from e
+            cls = getattr(mod, class_name, None)
+            if cls is None:
+                raise SystemExit(f"APP_TRANSPORT={transport_raw!r}: {module_path!r} has no class {class_name!r}")
+            if not callable(getattr(cls, "from_env", None)):
+                raise SystemExit(
+                    f"APP_TRANSPORT={transport_raw!r}: {class_name} needs a from_env() classmethod that returns a PromptTarget"
+                )
+            custom = cls.from_env()
+            if not isinstance(custom, PromptTarget):
+                raise SystemExit(
+                    f"APP_TRANSPORT={transport_raw!r}: {class_name}.from_env() returned {type(custom).__name__}, "
+                    "not a PromptTarget"
+                )
+            print(f"{label}: {transport_raw} (custom transport)")
+            return custom
+        else:
+            raise SystemExit(
+                f"APP_TRANSPORT={transport_raw!r}: use http (the default), browser, browser-api, or module:Class."
+            )
         target = AppChatTarget.from_env()
         print(f"{label}: {target._endpoint} (app)")
         return target
