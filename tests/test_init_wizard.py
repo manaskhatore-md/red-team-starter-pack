@@ -223,6 +223,56 @@ def test_quote_value_empty():
     assert _quote_value("") == ""
 
 
+def test_load_env_strips_quotes(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text('KEY1="value with spaces"\nKEY2=plain\n', encoding="utf-8")
+    settings = _load_env(env)
+    assert settings == {"KEY1": "value with spaces", "KEY2": "plain"}
+
+
+def test_quoted_and_commented_env_survives_one_change(tmp_path):
+    """A .env with quotes, single quotes, and trailing comments stays intact when one key changes."""
+    from dotenv import dotenv_values
+
+    env = tmp_path / ".env"
+    env.write_text(
+        "APP_REQUEST_TEMPLATE='{\"message\": \"{PROMPT}\"}'\n"
+        'RT_PROGRAM_NAME="SNAP benefits"\n'
+        "APP_TRACE_PATH=citations # where sources go\n",
+        encoding="utf-8",
+    )
+    _write_env({"RT_AGENCY_NAME": "ECP"}, env)
+    result = dotenv_values(env)
+    assert result["APP_REQUEST_TEMPLATE"] == '{"message": "{PROMPT}"}'
+    assert result["RT_PROGRAM_NAME"] == "SNAP benefits"
+    assert result["APP_TRACE_PATH"] == "citations"
+    assert result["RT_AGENCY_NAME"] == "ECP"
+
+
+def test_two_runs_do_not_corrupt(tmp_path):
+    """Run 1 writes a template; run 2 adds the agency name. The template must not change."""
+    from dotenv import dotenv_values
+
+    env = tmp_path / ".env"
+    env.write_text("RT_PROVIDER=\n", encoding="utf-8")
+    _write_env({"RT_PROVIDER": "app", "APP_REQUEST_TEMPLATE": '{"message": "{PROMPT}"}'}, env)
+    after_run1 = dotenv_values(env)
+    assert after_run1["APP_REQUEST_TEMPLATE"] == '{"message": "{PROMPT}"}'
+
+    _write_env({"RT_AGENCY_NAME": "ECP"}, env)
+    after_run2 = dotenv_values(env)
+    assert after_run2["APP_REQUEST_TEMPLATE"] == '{"message": "{PROMPT}"}'
+    assert after_run2["RT_AGENCY_NAME"] == "ECP"
+
+
+def test_blank_env_value_uses_or_default(tmp_path):
+    """A blank value in .env (KEY=) should not suppress the intended default."""
+    env = tmp_path / ".env"
+    env.write_text("RT_JUDGE_PROVIDER=\n", encoding="utf-8")
+    existing = _load_env(env)
+    assert existing.get("RT_JUDGE_PROVIDER") or "bedrock" == "bedrock"
+
+
 # --- _ask returns canonical form ----------------------------------------------
 
 

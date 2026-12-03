@@ -58,19 +58,12 @@ def _ask(prompt: str, default: str = "", choices: tuple[str, ...] = ()) -> str:
 
 
 def _load_env(path: Path) -> dict[str, str]:
-    """Read a .env file into an ordered dict, preserving blank values."""
-    settings: dict[str, str] = {}
+    """Read .env the way the kit does (python-dotenv): quotes removed, comments dropped."""
     if not path.exists():
-        return settings
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        settings[key.strip()] = value.strip()
-    return settings
+        return {}
+    from dotenv import dotenv_values
+
+    return {key: value or "" for key, value in dotenv_values(path).items()}
 
 
 def _quote_value(value: str) -> str:
@@ -303,40 +296,40 @@ def guided_init() -> dict[str, str]:
     print("\n=== Red Team Starter Pack -- Setup ===\n")
     print("This will create or update your .env file.\n")
 
-    provider = _ask("What are you testing?", existing.get("RT_PROVIDER", "app"), ("app", *MODEL_PROVIDERS))
+    provider = _ask("What are you testing?", existing.get("RT_PROVIDER") or "app", ("app", *MODEL_PROVIDERS))
     settings["RT_PROVIDER"] = provider
 
     if provider == "app":
-        endpoint = _ask("APP_ENDPOINT (the chat API URL)", existing.get("APP_ENDPOINT", ""))
+        endpoint = _ask("APP_ENDPOINT (the chat API URL)", existing.get("APP_ENDPOINT") or "")
         if endpoint:
             settings["APP_ENDPOINT"] = endpoint
         template = _ask(
             "APP_REQUEST_TEMPLATE (blank for default)",
-            existing.get("APP_REQUEST_TEMPLATE", '{"message": "{PROMPT}"}'),
+            existing.get("APP_REQUEST_TEMPLATE") or '{"message": "{PROMPT}"}',
         )
         if template and template != '{"message": "{PROMPT}"}':
             settings["APP_REQUEST_TEMPLATE"] = template
         response_path = _ask(
             "APP_RESPONSE_PATH (where the reply is, e.g. answer or choices.0.message.content)",
-            existing.get("APP_RESPONSE_PATH", ""),
+            existing.get("APP_RESPONSE_PATH") or "",
         )
         if response_path:
             settings["APP_RESPONSE_PATH"] = response_path
 
-    judge = _ask("Judge provider (grades the replies)", existing.get("RT_JUDGE_PROVIDER", "bedrock"), MODEL_PROVIDERS)
+    judge = _ask("Judge provider (grades the replies)", existing.get("RT_JUDGE_PROVIDER") or "bedrock", MODEL_PROVIDERS)
     settings["RT_JUDGE_PROVIDER"] = judge
 
-    program = _ask("Program name (what the bot helps with, e.g. SNAP benefits)", existing.get("RT_PROGRAM_NAME", ""))
+    program = _ask("Program name (what the bot helps with, e.g. SNAP benefits)", existing.get("RT_PROGRAM_NAME") or "")
     if program:
         settings["RT_PROGRAM_NAME"] = program
 
-    agency = _ask("Agency name", existing.get("RT_AGENCY_NAME", ""))
+    agency = _ask("Agency name", existing.get("RT_AGENCY_NAME") or "")
     if agency:
         settings["RT_AGENCY_NAME"] = agency
 
     record_type = _ask(
         "Record type (case, application, license, permit)",
-        existing.get("RT_RECORD_TYPE", "case"),
+        existing.get("RT_RECORD_TYPE") or "case",
     )
     if record_type:
         settings["RT_RECORD_TYPE"] = record_type
@@ -389,12 +382,12 @@ def from_curl_init() -> dict[str, str]:
 
     judge = _ask(
         "\nJudge provider (grades the replies)",
-        existing.get("RT_JUDGE_PROVIDER", "bedrock"),
+        existing.get("RT_JUDGE_PROVIDER") or "bedrock",
         MODEL_PROVIDERS,
     )
     settings["RT_JUDGE_PROVIDER"] = judge
 
-    program = _ask("Program name (what the bot helps with)", existing.get("RT_PROGRAM_NAME", ""))
+    program = _ask("Program name (what the bot helps with)", existing.get("RT_PROGRAM_NAME") or "")
     if program:
         settings["RT_PROGRAM_NAME"] = program
 
@@ -435,7 +428,7 @@ def main():
         print("Cancelled.")
         return 0
 
-    _write_env(merged, ENV_FILE)
+    _write_env({k: v for k, v in merged.items() if old_settings.get(k, "") != v}, ENV_FILE)
     print(f"\nWrote {ENV_FILE}")
     print("Next: rt smoke   (check that the connection works)")
     return 0
