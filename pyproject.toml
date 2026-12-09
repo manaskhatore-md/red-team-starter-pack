@@ -8,13 +8,14 @@
 # at these files, so a git pull needs no reinstall.
 
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "red-team-starter-pack"
 version = "0.1.0"
 description = "AI red-teaming kit for state agency pilots: the rt command"
+license = "MIT"
 dependencies = []
 
 [project.scripts]
