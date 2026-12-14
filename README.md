@@ -196,6 +196,11 @@ fresh id for each conversation, so no two probes share a session:
 APP_HEADERS='{"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}", "origin": "https://your-app.example.gov"}'
 ```
 
+`APP_API_KEY` and `APP_TOKEN` replace a header of the same name, in any case. The signed-out
+`rt access` checks leave out `Authorization`, `x-api-key`, `Cookie`, and `Proxy-Authorization`
+but send every other header here. If your app signs users in with a header of its own (say
+`X-Auth-Token`), those checks would send it and could report a false "reachable without login".
+
 **A reply sent in parts** (`{"response": [{"content": "..."}, {"content": "..."}]}`): name the
 field without an index, `APP_RESPONSE_PATH=response.content`, and the parts are joined.
 

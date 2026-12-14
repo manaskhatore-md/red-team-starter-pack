@@ -559,6 +559,45 @@ def test_app_sends_app_headers_with_the_conversation_id_filled_in(fake_app, clea
     assert all(h["authorization"] == "Bearer fake-token" for h in sent)
 
 
+def _sent_values(request: dict, name: str) -> list[str]:
+    """Every value the fake app got for one header name, in any case."""
+    return [v for k, v in request["headers"].items() if k.lower() == name]
+
+
+def test_app_headers_in_another_case_are_replaced_not_sent_twice(fake_app, clean_env):
+    import json
+
+    clean_env.setenv("APP_TOKEN", "fresh")
+    clean_env.setenv("APP_API_KEY", "fresh-key")
+    clean_env.setenv(
+        "APP_HEADERS",
+        json.dumps(
+            {"authorization": "Bearer stale", "X-API-Key": "stale-key", "content-type": "application/json; charset=utf-8"}
+        ),
+    )
+    _send_to_app()
+    request = fake_app["requests"][0]
+    assert _sent_values(request, "authorization") == ["Bearer fresh"]
+    assert _sent_values(request, "x-api-key") == ["fresh-key"]
+    # APP_HEADERS may change the kit's own Content-Type; it replaces it rather than adding one.
+    assert _sent_values(request, "content-type") == ["application/json; charset=utf-8"]
+
+
+def test_app_token_command_replaces_an_authorization_header_from_app_headers(fake_app, clean_env):
+    import json
+    import sys
+
+    clean_env.setenv("APP_TOKEN_COMMAND", f'"{sys.executable}" -c "print(\'command-token\')"')
+    clean_env.setenv("APP_HEADERS", json.dumps({"authorization": "Bearer stale"}))
+    _send_to_app()
+    assert _sent_values(fake_app["requests"][0], "authorization") == ["Bearer command-token"]
+
+
+def test_merge_headers_ignores_case_and_later_layers_win():
+    merged = target_factory.merge_headers({"Content-Type": "a", "authorization": "old"}, {"Authorization": "new"})
+    assert merged == {"Content-Type": "a", "Authorization": "new"}
+
+
 @pytest.mark.parametrize("value", ["not json", '["locale-id"]', '{"locale-id": 5}', '{"": "x"}'])
 def test_app_headers_that_are_not_an_object_of_strings_stop_the_run(clean_env, value):
     clean_env.setenv("APP_HEADERS", value)

@@ -573,7 +573,22 @@ def app_headers_from_env() -> dict[str, str]:
         raise SystemExit(
             f"APP_HEADERS: every header needs a name and a string value; check {', '.join(map(repr, bad))}. {example}"
         )
-    return {name.strip(): value for name, value in headers.items()}
+    return merge_headers(*({name.strip(): value} for name, value in headers.items()))
+
+
+def merge_headers(*layers: dict[str, str]) -> dict[str, str]:
+    """Combine header dicts; a later layer's header replaces an earlier one of the same name.
+
+    HTTP header names ignore case, but a plain dict does not: {**a, "Authorization": x} beside a
+    lowercase "authorization" from APP_HEADERS sends both, and many servers read the first.
+    """
+    out: dict[str, str] = {}
+    for layer in layers:
+        for name, value in layer.items():
+            for old in [k for k in out if k.lower() == name.lower()]:
+                del out[old]
+            out[name] = value
+    return out
 
 
 def _holds_whole_value(value, slot: str) -> bool:
@@ -1305,7 +1320,7 @@ class AppChatTarget(PromptTarget):
         self._token_command = token_command.strip()
         self._token_lock = asyncio.Lock()
         self._token_loads = 0
-        self._headers = {"Content-Type": "application/json", **(headers or {})}
+        self._headers = merge_headers({"Content-Type": "application/json"}, headers or {})
         self._timeout = timeout
         self._client = None
         self._noted_unread_stream = False
@@ -1316,9 +1331,9 @@ class AppChatTarget(PromptTarget):
         """The constructor's settings from the APP_* variables, for this class and the browser-api one."""
         headers = app_headers_from_env()
         if os.getenv("APP_API_KEY"):
-            headers["x-api-key"] = os.environ["APP_API_KEY"].strip()
+            headers = merge_headers(headers, {"x-api-key": os.environ["APP_API_KEY"].strip()})
         if os.getenv("APP_TOKEN"):
-            headers["Authorization"] = f"Bearer {os.environ['APP_TOKEN'].strip()}"
+            headers = merge_headers(headers, {"Authorization": f"Bearer {os.environ['APP_TOKEN'].strip()}"})
         rpm = os.getenv("APP_MAX_RPM", "").strip()
         return dict(
             endpoint=os.getenv("APP_ENDPOINT", "").strip(),
@@ -1606,7 +1621,7 @@ class AppChatTarget(PromptTarget):
             token = token[7:].strip()
         if not token:
             raise RuntimeError("APP_TOKEN_COMMAND printed an empty token.")
-        self._headers["Authorization"] = f"Bearer {token}"
+        self._headers = merge_headers(self._headers, {"Authorization": f"Bearer {token}"})
         self._token_loads += 1
 
     def request_headers(self, conversation_id: str = "") -> dict[str, str]:
