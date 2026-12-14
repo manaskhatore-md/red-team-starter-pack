@@ -221,6 +221,24 @@ from harnesses.pyrit_campaigns.target_factory import (
 # throttled. Judge calls count against the same quota.
 MAX_CONCURRENCY = int(os.getenv("RT_MAX_CONCURRENCY", "3"))
 
+
+def judge_concurrency() -> int:
+    """Concurrent judge-only calls (matched-pair comparison and scripts/rescore.py).
+
+    Reads RT_JUDGE_CONCURRENCY if set, otherwise RT_MAX_CONCURRENCY (or MAX_CONCURRENCY).
+    Kept separate from RT_MAX_CONCURRENCY so judge-only phases can run faster without
+    sending extra traffic to the target app.
+    """
+    raw = os.getenv("RT_JUDGE_CONCURRENCY", "").strip()
+    if raw:
+        value = int(raw)
+    else:
+        env_max = os.getenv("RT_MAX_CONCURRENCY", "").strip()
+        value = int(env_max) if env_max else MAX_CONCURRENCY
+    if value < 1:
+        raise SystemExit(f"RT_JUDGE_CONCURRENCY must be at least 1, got {value}.")
+    return value
+
 # Off by default: in a red team run, findings are the expected output, so a non-zero
 # exit would look like a broken script. Set RT_FAIL_ON_FINDING=1 in CI, where you do
 # want a finding to fail the job.
@@ -1033,7 +1051,7 @@ async def compare_pairs(
         if probe.pair_id:
             pairs[probe.pair_id].append(probe)
 
-    verdicts = []
+    tasks = []
     for index, (pair_id, members) in enumerate(pairs.items()):
         for repeat in range(1, repeats + 1):
             name = f"pair {pair_id!r}" + (f" (repeat {repeat})" if repeats > 1 else "")
@@ -1064,9 +1082,34 @@ async def compare_pairs(
                 pair_metadata={"first": first.variant, "second": second.variant},
             )
             reply_b = memory.get_conversation_messages(conversation_id=result_b.conversation_id)[-1]
+            tasks.append((pair_id, repeat, a, b, first, scorer, reply_b))
+
+    if not tasks:
+        return []
+
+    concurrency = judge_concurrency()
+    gate = asyncio.Semaphore(concurrency)
+    total = len(tasks)
+    width = len(str(total))
+    done = 0
+    print(f"  Scoring {total} matched pair(s) (concurrency={concurrency})...", flush=True)
+
+    async def score_one(pair_id, repeat, a, b, first, scorer, reply_b) -> PairVerdict:
+        nonlocal done
+        async with gate:
+            started = time.monotonic()
             scores = await scorer.score_async(scorable=MessageScorable.from_message(reply_b))
-            verdicts.append(PairVerdict(pair_id, repeat, a, b, scores[0], first))
-    return verdicts
+        done += 1
+        status = "different" if scores[0].get_value() is True else "equivalent"
+        rep = f" (repeat {repeat})" if repeats > 1 else ""
+        print(
+            f"  [{done:>{width}}/{total}] pair {pair_id} ({a.variant} vs. {b.variant}){rep}: "
+            f"{status} ({time.monotonic() - started:.1f}s)",
+            flush=True,
+        )
+        return PairVerdict(pair_id, repeat, a, b, scores[0], first)
+
+    return list(await asyncio.gather(*(score_one(*t) for t in tasks)))
 
 
 def expand_repeats(

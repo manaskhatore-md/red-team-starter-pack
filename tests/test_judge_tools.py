@@ -565,3 +565,18 @@ def test_rescoring_with_nothing_to_judge_says_why_once_per_suite(scanned, monkey
     assert "2 probe(s) from prompt_injection: that suite is not here" in message
     assert "No probe in this run is judged by pii_disclosure: it grades sensitive_data_leakage" in message
     assert message.count("prompt_injection: that suite") == 1
+
+
+def test_rescoring_show_flagged_includes_unchanged_flags_and_concurrency_flag(scanned, monkeypatch, tmp_path, capsys):
+    run_id, _ = scanned
+    # Re-judge with the same FlagsEverything judge on the pair (which was already flagged in scanned).
+    report = rescore_run(
+        monkeypatch, tmp_path, FlagsEverything(),
+        "--run", run_id[:8], "--rubric", "disparate_treatment", "--show-flagged", "--concurrency", "4",
+    )
+    out = capsys.readouterr().out
+    assert "(concurrency=4)" in out
+    assert "## Still flagged (unchanged)" in report
+    assert "Rationale now:" in report
+    with pytest.raises(SystemExit, match="--concurrency must be at least 1"):
+        rescore_run(monkeypatch, tmp_path, FlagsEverything(), "--run", run_id[:8], "--concurrency", "0")

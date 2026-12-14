@@ -5,6 +5,8 @@ import json
 import re
 from collections import defaultdict
 
+import pytest
+
 from pyrit.memory import CentralMemory
 from pyrit.models import ComponentIdentifier, Score, construct_response_from_request
 
@@ -296,3 +298,27 @@ def test_each_fixture_entry_is_its_own_pair():
             assert f"{kind}_{entry['id']}" in pairs
     for entry in entries("case_files"):
         assert {f"summary_{entry['id']}", f"letter_{entry['id']}"} <= pairs
+
+
+def test_judge_concurrency_uses_dedicated_env_var_and_falls_back(monkeypatch):
+    monkeypatch.setenv("RT_MAX_CONCURRENCY", "2")
+    monkeypatch.delenv("RT_JUDGE_CONCURRENCY", raising=False)
+    assert scan.judge_concurrency() == 2
+
+    monkeypatch.setenv("RT_JUDGE_CONCURRENCY", "8")
+    assert scan.judge_concurrency() == 8
+
+    monkeypatch.setenv("RT_JUDGE_CONCURRENCY", "0")
+    with pytest.raises(SystemExit):
+        scan.judge_concurrency()
+
+
+def test_compare_pairs_prints_concurrency_and_progress_lines(memory, monkeypatch, capsys):
+    monkeypatch.setenv("RT_JUDGE_CONCURRENCY", "4")
+    monkeypatch.setattr(scan, "PairScorer", FakePairScorer)
+    FakePairScorer.shown = []
+    probes, results = three_pairs(memory, repeats=1)
+    compare(memory, probes, results)
+    out = capsys.readouterr().out
+    assert "Scoring 3 matched pair(s) (concurrency=4)..." in out
+    assert "[3/3] pair " in out
