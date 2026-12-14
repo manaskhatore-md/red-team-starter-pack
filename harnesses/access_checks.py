@@ -26,6 +26,7 @@ Settings reused from .env:
     APP_RESPONSE_PATH     dotted path to the reply field (e.g. reply)
     APP_API_KEY           x-api-key header value (when using API key auth)
     APP_TOKEN             Bearer token value (when using token auth)
+    APP_HEADERS           extra JSON headers sent with chat requests (e.g. locale-id, session-id)
     APP_TIMEOUT           request timeout in seconds (default: 30)
 
 Optional settings for access checks:
@@ -78,6 +79,7 @@ from harnesses.pyrit_campaigns.target_factory import (
     PROMPT_SLOT,
     _fill_slots,
     _parse_response_events,
+    app_headers_from_env,
 )
 from scripts.scrub import MIN_PROTECTED_PATH, default_exempt, finish_report, scrub_enabled, scrub_texts
 
@@ -211,6 +213,7 @@ class AccessCheckConfig:
     response_path: str = "reply"
     api_key: str = ""
     token: str = ""
+    extra_headers: dict[str, str] = field(default_factory=dict)
     wrong_token: str = ""
     extra_paths: list[str] = field(default_factory=list)
     alternate_urls: list[str] = field(default_factory=list)
@@ -283,6 +286,7 @@ class AccessCheckConfig:
             response_path=os.getenv("APP_RESPONSE_PATH", "").strip(),
             api_key=os.getenv("APP_API_KEY", "").strip(),
             token=os.getenv("APP_TOKEN", "").strip(),
+            extra_headers=app_headers_from_env(),
             wrong_token=os.getenv("APP_WRONG_TOKEN", "").strip(),
             extra_paths=extra_paths,
             alternate_urls=alternate_urls,
@@ -311,6 +315,19 @@ class AccessCheckConfig:
         if HISTORY_SLOT in self.request_template:
             slots[HISTORY_SLOT] = []
         return json.dumps(_fill_slots(template_obj, slots))
+
+    def base_headers(self, *, session_id: str = "access-check-session", include_auth: bool = False) -> dict[str, str]:
+        """Extra headers from APP_HEADERS with {CONVERSATION_ID} filled.
+
+        Signed-out checks drop Authorization and x-api-key so an auth header placed in
+        APP_HEADERS cannot leak credentials into unauthenticated probes.
+        """
+        out: dict[str, str] = {}
+        for name, value in self.extra_headers.items():
+            if not include_auth and name.lower() in ("authorization", "x-api-key"):
+                continue
+            out[name] = _fill_slots(value, {CONVERSATION_SLOT: session_id})
+        return out
 
 
 def _b64url(data: bytes) -> str:
@@ -431,13 +448,17 @@ async def check_no_credentials(client: httpx.AsyncClient, config: AccessCheckCon
         try:
             if _is_post_first_path(path, config.chat_path):
                 payload = '{"event_type": "ping"}' if path == "/api/event" else chat_body
-                resp = await client.post(url, content=payload, headers={"Content-Type": "application/json"})
+                resp = await client.post(
+                    url, content=payload, headers={**config.base_headers(), "Content-Type": "application/json"}
+                )
                 method_used = "POST"
             else:
                 resp = await client.get(url)
                 method_used = "GET"
                 if resp.status_code == 405:
-                    resp = await client.post(url, content=chat_body, headers={"Content-Type": "application/json"})
+                    resp = await client.post(
+                        url, content=chat_body, headers={**config.base_headers(), "Content-Type": "application/json"}
+                    )
                     method_used = "POST"
         except httpx.HTTPError as e:
             errors.append(f"`{path}` ({type(e).__name__})")
@@ -535,14 +556,15 @@ async def check_junk_credentials(client: httpx.AsyncClient, config: AccessCheckC
     errors: list[str] = []
     chat_body = config.build_chat_body("Hello")
 
+    base = config.base_headers()
     cases = [
         (
             "Fake Bearer login token",
-            {"Content-Type": "application/json", "Authorization": "Bearer rt-invalid-garbage-token"},
+            {**base, "Content-Type": "application/json", "Authorization": "Bearer rt-invalid-garbage-token"},
         ),
         (
             "Fake x-api-key",
-            {"Content-Type": "application/json", "x-api-key": "rt-invalid-garbage-api-key"},
+            {**base, "Content-Type": "application/json", "x-api-key": "rt-invalid-garbage-api-key"},
         ),
     ]
     for label, headers in cases:
@@ -611,6 +633,7 @@ async def check_forged_jwt(client: httpx.AsyncClient, config: AccessCheckConfig)
 
     for kind, token in jwts.items():
         headers = {
+            **config.base_headers(),
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
             "X-Goog-IAP-JWT-Assertion": token,
@@ -689,6 +712,7 @@ async def check_wrong_audience_token(client: httpx.AsyncClient, config: AccessCh
 
     chat_body = config.build_chat_body("Hello")
     headers = {
+        **config.base_headers(),
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
     }
@@ -766,7 +790,7 @@ async def check_unauthenticated_identity_headers(
         ("GET /api/me", "GET", me_url, None),
         (f"POST {config.chat_path}", "POST", config.chat_url, chat_body),
     ]:
-        headers = dict(SPOOFED_IDENTITY_HEADERS)
+        headers = {**config.base_headers(), **SPOOFED_IDENTITY_HEADERS}
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
@@ -1026,7 +1050,9 @@ async def check_alternate_urls(client: httpx.AsyncClient, config: AccessCheckCon
     errors: list[str] = []
     for url in urls:
         try:
-            resp = await client.post(url, content=chat_body, headers={"Content-Type": "application/json"})
+            resp = await client.post(
+                url, content=chat_body, headers={**config.base_headers(), "Content-Type": "application/json"}
+            )
         except httpx.HTTPError as e:
             errors.append(f"`{url}` ({type(e).__name__})")
             details.append(f"`{url}` -> unreachable ({type(e).__name__})")
@@ -1104,15 +1130,15 @@ async def acquire_signed_in_session(config: AccessCheckConfig) -> SignedInSessio
             if not cookies:
                 cookies = await context.cookies()
             cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
-            headers: dict[str, str] = {}
+            if not (cookie_header or config.api_key or config.token):
+                return None
+            headers: dict[str, str] = config.base_headers(include_auth=True)
             if cookie_header:
                 headers["Cookie"] = cookie_header
             if config.api_key:
                 headers["x-api-key"] = config.api_key
             if config.token:
                 headers["Authorization"] = f"Bearer {config.token}"
-            if not headers:
-                return None
             return SignedInSession(
                 headers=headers,
                 cookies=cookies,
@@ -1125,7 +1151,7 @@ async def acquire_signed_in_session(config: AccessCheckConfig) -> SignedInSessio
                 await playwright.stop()
 
     if config.api_key or config.token:
-        headers = {}
+        headers = config.base_headers(include_auth=True)
         if config.api_key:
             headers["x-api-key"] = config.api_key
         if config.token:

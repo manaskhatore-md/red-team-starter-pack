@@ -540,6 +540,56 @@ def test_app_sends_the_api_key_and_token_headers(fake_app, clean_env):
     assert headers["authorization"] == "Bearer fake-token"
 
 
+def test_app_sends_app_headers_with_the_conversation_id_filled_in(fake_app, clean_env):
+    import json
+
+    clean_env.setenv("APP_TOKEN", "fake-token")
+    clean_env.setenv(
+        "APP_HEADERS",
+        json.dumps({"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}", "Authorization": "Bearer other"}),
+    )
+    _send_to_app()
+    _send_to_app()
+    sent = [{k.lower(): v for k, v in r["headers"].items()} for r in fake_app["requests"]]
+    assert all(h["locale-id"] == "en_US" for h in sent)
+    # A fresh id for each conversation, not the slot's name.
+    ids = [h["session-id"] for h in sent]
+    assert all(i.startswith("rt-") and "{" not in i for i in ids) and ids[0] != ids[1]
+    # APP_TOKEN wins over an Authorization header in APP_HEADERS.
+    assert all(h["authorization"] == "Bearer fake-token" for h in sent)
+
+
+@pytest.mark.parametrize("value", ["not json", '["locale-id"]', '{"locale-id": 5}', '{"": "x"}'])
+def test_app_headers_that_are_not_an_object_of_strings_stop_the_run(clean_env, value):
+    clean_env.setenv("APP_HEADERS", value)
+    with pytest.raises(SystemExit) as e:
+        target_factory.app_headers_from_env()
+    assert "APP_HEADERS" in str(e.value)
+
+
+def test_app_response_path_joins_a_field_from_every_item_of_a_list(fake_app, clean_env):
+    import json
+
+    parts = [{"content": "First part.", "contentType": "PlainText"}, {"contentType": "X"}, {"content": "Second part."}]
+    fake_app["replies"] = [(200, json.dumps({"response": parts}))]
+    clean_env.setenv("APP_RESPONSE_PATH", "response.content")
+    assert _send_to_app() == "First part.\n\nSecond part."
+    # An index after the field picks one of them, whole.
+    clean_env.setenv("APP_RESPONSE_PATH", "response.content.1")
+    fake_app["replies"] = [(200, json.dumps({"response": parts}))]
+    assert _send_to_app() == "Second part."
+
+
+def test_app_response_path_over_a_list_with_no_values_is_a_null_answer(fake_app, clean_env):
+    import json
+
+    fake_app["replies"] = [(200, json.dumps({"response": [{"content": None}]}))]
+    clean_env.setenv("APP_RESPONSE_PATH", "response.content")
+    with pytest.raises(Exception) as e:
+        _send_to_app()
+    assert "null" in str(e.value)
+
+
 def test_app_response_path_reads_nested_fields_and_list_items(fake_app, clean_env):
     import json
 
