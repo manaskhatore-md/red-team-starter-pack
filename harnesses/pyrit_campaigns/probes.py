@@ -411,7 +411,7 @@ def _probe(seed, expanded, dataset: str, pack: Pack, values: dict[str, str], tem
         ask=expanded.ask,
         fact_source=" ".join(str(entry.get("source") or "").split()),
         confirmed_on=confirmed.isoformat() if confirmed else "",
-        unconfirmed=entry.get("status") == "real" and blank(entry.get("confirmed_by")),
+        unconfirmed=bool(metadata.get("unconfirmed")) or (entry.get("status") == "real" and blank(entry.get("confirmed_by"))),
         version=expanded.version,
         unreviewed=unreviewed(expanded.entry, expanded.version),
     )

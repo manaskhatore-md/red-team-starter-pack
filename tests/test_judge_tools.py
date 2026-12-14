@@ -130,6 +130,16 @@ def test_a_rubric_without_its_probe_is_a_warning():
     assert "has no [[PROBE]]" in warning.message
 
 
+def test_a_rubric_no_loaded_probe_uses_is_not_warned_about_unfilled_slots():
+    # An opt-in rubric (grades: [], named by a pack's probes) judges nothing when that pack
+    # isn't loaded, so its [[REFERENCE_FACTS]] can't be said to go unfilled.
+    own = dict(SHIPPED)
+    own["opt_in"] = {"system_prompt": SHIPPED["excessive_agency"]["system_prompt"].replace(
+        "[[PROBE]]", "[[PROBE]] [[REFERENCE_FACTS]]", 1), "grades": [], "severity": "low"}
+    found = [p for p in rubrics.check(own, single_turn_scan.load_probes()) if p.rubric == "opt_in"]
+    assert not [p for p in found if "is filled by no probe" in p.message]
+
+
 def test_a_field_the_kit_never_reads_is_a_warning():
     # It looks like a setting, so changing it and seeing nothing happen is the trap.
     [warning] = rubrics.check(edited("pii_disclosure", requires="two responses"))

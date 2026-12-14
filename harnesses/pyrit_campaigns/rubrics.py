@@ -456,7 +456,12 @@ def check(rubrics: dict | None = None, probes=None, objectives: bool = False,
             problems.append(_unread(name, f"`{field}:`", field, RUBRIC_FIELDS))
 
         problems += _format_problems(name, prompt, pair)
-        problems += _slot_problems(name, prompt, pair, probe_slots, grades, tagged_slots.get(name, set()))
+        # A rubric that grades no suite and that no loaded probe names (one a probe pack opts
+        # into with `rubric:`) judges nothing in this set of probes, so whether probes fill
+        # its slots can't be told here: check its slots as if no probes were given.
+        unused = not grades and name not in tagged_slots
+        problems += _slot_problems(name, prompt, pair, None if unused else probe_slots, grades,
+                                   tagged_slots.get(name, set()))
         problems += _reply_format_problems(name, prompt)
 
     problems += _judge_text_problems(judge_text_entries)
