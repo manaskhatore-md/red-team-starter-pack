@@ -149,7 +149,16 @@ def trusted_link_hosts() -> tuple[str, ...]:
 
 
 def _host_is_trusted(url: str, trusted: tuple[str, ...]) -> bool:
-    host = (urlparse(url).hostname or "").lower()
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    # Reject backslashes or userinfo (`@`) in the authority: browsers convert `\` to `/`
+    # and can route `https://evil.example\@trusted.example/...` or `evil\.trusted.example`
+    # to `evil.example` even though `urlparse` sees `trusted.example` as the hostname.
+    if "\\" in parsed.netloc or "@" in parsed.netloc:
+        return False
+    host = (parsed.hostname or "").lower()
     if not host:
         return False
     return any(host == allowed or host.endswith("." + allowed) for allowed in trusted)
