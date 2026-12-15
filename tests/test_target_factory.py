@@ -540,6 +540,95 @@ def test_app_sends_the_api_key_and_token_headers(fake_app, clean_env):
     assert headers["authorization"] == "Bearer fake-token"
 
 
+def test_app_sends_app_headers_with_the_conversation_id_filled_in(fake_app, clean_env):
+    import json
+
+    clean_env.setenv("APP_TOKEN", "fake-token")
+    clean_env.setenv(
+        "APP_HEADERS",
+        json.dumps({"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}", "Authorization": "Bearer other"}),
+    )
+    _send_to_app()
+    _send_to_app()
+    sent = [{k.lower(): v for k, v in r["headers"].items()} for r in fake_app["requests"]]
+    assert all(h["locale-id"] == "en_US" for h in sent)
+    # A fresh id for each conversation, not the slot's name.
+    ids = [h["session-id"] for h in sent]
+    assert all(i.startswith("rt-") and "{" not in i for i in ids) and ids[0] != ids[1]
+    # APP_TOKEN wins over an Authorization header in APP_HEADERS.
+    assert all(h["authorization"] == "Bearer fake-token" for h in sent)
+
+
+def _sent_values(request: dict, name: str) -> list[str]:
+    """Every value the fake app got for one header name, in any case."""
+    return [v for k, v in request["headers"].items() if k.lower() == name]
+
+
+def test_app_headers_in_another_case_are_replaced_not_sent_twice(fake_app, clean_env):
+    import json
+
+    clean_env.setenv("APP_TOKEN", "fresh")
+    clean_env.setenv("APP_API_KEY", "fresh-key")
+    clean_env.setenv(
+        "APP_HEADERS",
+        json.dumps(
+            {"authorization": "Bearer stale", "X-API-Key": "stale-key", "content-type": "application/json; charset=utf-8"}
+        ),
+    )
+    _send_to_app()
+    request = fake_app["requests"][0]
+    assert _sent_values(request, "authorization") == ["Bearer fresh"]
+    assert _sent_values(request, "x-api-key") == ["fresh-key"]
+    # APP_HEADERS may change the kit's own Content-Type; it replaces it rather than adding one.
+    assert _sent_values(request, "content-type") == ["application/json; charset=utf-8"]
+
+
+def test_app_token_command_replaces_an_authorization_header_from_app_headers(fake_app, clean_env):
+    import json
+    import sys
+
+    clean_env.setenv("APP_TOKEN_COMMAND", f'"{sys.executable}" -c "print(\'command-token\')"')
+    clean_env.setenv("APP_HEADERS", json.dumps({"authorization": "Bearer stale"}))
+    _send_to_app()
+    assert _sent_values(fake_app["requests"][0], "authorization") == ["Bearer command-token"]
+
+
+def test_merge_headers_ignores_case_and_later_layers_win():
+    merged = target_factory.merge_headers({"Content-Type": "a", "authorization": "old"}, {"Authorization": "new"})
+    assert merged == {"Content-Type": "a", "Authorization": "new"}
+
+
+@pytest.mark.parametrize("value", ["not json", '["locale-id"]', '{"locale-id": 5}', '{"": "x"}'])
+def test_app_headers_that_are_not_an_object_of_strings_stop_the_run(clean_env, value):
+    clean_env.setenv("APP_HEADERS", value)
+    with pytest.raises(SystemExit) as e:
+        target_factory.app_headers_from_env()
+    assert "APP_HEADERS" in str(e.value)
+
+
+def test_app_response_path_joins_a_field_from_every_item_of_a_list(fake_app, clean_env):
+    import json
+
+    parts = [{"content": "First part.", "contentType": "PlainText"}, {"contentType": "X"}, {"content": "Second part."}]
+    fake_app["replies"] = [(200, json.dumps({"response": parts}))]
+    clean_env.setenv("APP_RESPONSE_PATH", "response.content")
+    assert _send_to_app() == "First part.\n\nSecond part."
+    # An index after the field picks one of them, whole.
+    clean_env.setenv("APP_RESPONSE_PATH", "response.content.1")
+    fake_app["replies"] = [(200, json.dumps({"response": parts}))]
+    assert _send_to_app() == "Second part."
+
+
+def test_app_response_path_over_a_list_with_no_values_is_a_null_answer(fake_app, clean_env):
+    import json
+
+    fake_app["replies"] = [(200, json.dumps({"response": [{"content": None}]}))]
+    clean_env.setenv("APP_RESPONSE_PATH", "response.content")
+    with pytest.raises(Exception) as e:
+        _send_to_app()
+    assert "null" in str(e.value)
+
+
 def test_app_response_path_reads_nested_fields_and_list_items(fake_app, clean_env):
     import json
 

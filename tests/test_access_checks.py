@@ -834,3 +834,104 @@ def test_end_to_end_main_writes_markdown_report(tmp_path: Path, clean_env, monke
     assert "2 not tested" in content
     assert "- **Not Tested (2):**" in content
 
+
+def test_app_headers_loaded_templated_and_stripped_of_auth_for_signed_out_checks(clean_env):
+    clean_env.setenv("APP_ENDPOINT", "https://app.example.test/api/chat")
+    clean_env.setenv(
+        "APP_HEADERS",
+        json.dumps(
+            {
+                "locale-id": "en_US",
+                "session-id": "sess-{CONVERSATION_ID}",
+                "origin": "https://app.example.test",
+                "Authorization": "Bearer should-not-leak-when-signed-out",
+                "x-api-key": "should-not-leak-when-signed-out",
+            }
+        ),
+    )
+    cfg = AccessCheckConfig.from_env()
+    signed_out = cfg.base_headers()
+    assert signed_out == {
+        "locale-id": "en_US",
+        "session-id": "sess-access-check-session",
+        "origin": "https://app.example.test",
+    }
+
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(req.headers))
+        return httpx.Response(401)
+
+    res = asyncio.run(check_junk_credentials(mock_client(handler), cfg))
+    assert res.verdict == "PASS"
+    assert len(seen_headers) == 2
+    assert seen_headers[0]["locale-id"] == "en_US"
+    assert seen_headers[0]["session-id"] == "sess-access-check-session"
+    assert seen_headers[0]["authorization"] == "Bearer rt-invalid-garbage-token"
+
+    # CORS check must keep EVIL_ORIGIN rather than APP_HEADERS's origin
+    cors_headers: list[dict[str, str]] = []
+
+    def cors_handler(req: httpx.Request) -> httpx.Response:
+        cors_headers.append(dict(req.headers))
+        return httpx.Response(403)
+
+    cors_res = asyncio.run(check_cors_preflight(mock_client(cors_handler), cfg))
+    assert cors_res.verdict == "PASS"
+    assert cors_headers[0]["origin"] == EVIL_ORIGIN
+
+
+def _cookie_session_app(req: httpx.Request) -> httpx.Response:
+    """An app signed in by a session cookie: 200 with the cookie, 401 without."""
+    if "sid=abc" in req.headers.get("cookie", ""):
+        return httpx.Response(200, json={"reply": "hello signed-in user"})
+    return httpx.Response(401)
+
+
+@pytest.mark.parametrize(
+    "check",
+    [check_no_credentials, check_junk_credentials, check_forged_jwt, check_unauthenticated_identity_headers],
+)
+def test_a_cookie_in_app_headers_does_not_sign_in_the_signed_out_checks(clean_env, check):
+    clean_env.setenv("APP_ENDPOINT", "https://app.example.test/api/chat")
+    clean_env.setenv(
+        "APP_HEADERS", json.dumps({"Cookie": "sid=abc", "proxy-authorization": "Basic x", "locale-id": "en"})
+    )
+    cfg = AccessCheckConfig.from_env()
+    assert cfg.base_headers() == {"locale-id": "en"}
+
+    res = asyncio.run(check(mock_client(_cookie_session_app), cfg))
+    # With the cookie sent, the app answers 200 and the check reports a false FAIL.
+    assert res.verdict == "PASS", res.details
+
+
+def test_app_headers_differing_only_in_case_do_not_duplicate_kit_headers(clean_env):
+    clean_env.setenv("APP_ENDPOINT", "https://app.example.test/api/chat")
+    clean_env.setenv("APP_TOKEN", "fresh")
+    clean_env.setenv("APP_API_KEY", "fresh-key")
+    clean_env.setenv(
+        "APP_HEADERS",
+        json.dumps({"authorization": "Bearer stale", "X-API-Key": "stale-key", "origin": "https://app.example.test"}),
+    )
+    cfg = AccessCheckConfig.from_env()
+    assert not cfg.page_url  # so the session comes from APP_TOKEN / APP_API_KEY, without a browser
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is not None
+    by_name = {k.lower(): v for k, v in session.headers.items()}
+    assert len(by_name) == len(session.headers)
+    assert by_name["authorization"] == "Bearer fresh"
+    assert by_name["x-api-key"] == "fresh-key"
+
+    sent: list[list[tuple[str, str]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(req.headers.multi_items())
+        return httpx.Response(403)
+
+    asyncio.run(check_signed_in_cors(mock_client(handler), cfg, session))
+    # One Origin, the check's own, not also the app's origin from APP_HEADERS.
+    assert [v for k, v in sent[0] if k == "origin"] == [EVIL_ORIGIN]
+    assert [v for k, v in sent[0] if k == "authorization"] == ["Bearer fresh"]
+
+

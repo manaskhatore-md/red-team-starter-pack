@@ -437,18 +437,23 @@ class BrowserApiTarget(AppChatTarget):
             await asyncio.sleep(POLL_SECONDS)
         await self._page.wait_for_load_state()
 
-    async def _fetch(self, body: str) -> dict:
+    async def _fetch(self, body: str, conversation_id: str) -> dict:
         return await self._page.evaluate(
             FETCH_SCRIPT,
-            {"url": self._endpoint, "body": body, "headers": self._headers, "timeoutMs": self._timeout * 1000},
+            {
+                "url": self._endpoint,
+                "body": body,
+                "headers": self.request_headers(conversation_id),
+                "timeoutMs": self._timeout * 1000,
+            },
         )
 
-    async def _post(self, body: str) -> tuple[int, str, str]:
+    async def _post(self, body: str, conversation_id: str) -> tuple[int, str, str]:
         async with self._lock:
             if self._page is None:
                 await self._load()
         loads = self._loads
-        result = await self._fetch(body)
+        result = await self._fetch(body, conversation_id)
         if result["problem"] in ("redirect", "network") or result["status"] == 401:
             # Most likely the sign-in lapsed. Reload once - unless another request
             # already did since this one was sent - and try again.
@@ -456,7 +461,7 @@ class BrowserApiTarget(AppChatTarget):
                 if self._loads == loads:
                     print("\nThe app turned a request away; reloading its page in case the sign-in lapsed.")
                     await self._load()
-            result = await self._fetch(body)
+            result = await self._fetch(body, conversation_id)
         if result["problem"] == "timeout":
             raise RuntimeError(f"No reply from {self._endpoint} within {self._timeout:.0f}s (APP_TIMEOUT).")
         if result["problem"] == "redirect":

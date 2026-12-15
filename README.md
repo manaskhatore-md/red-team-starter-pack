@@ -188,6 +188,22 @@ the request fails with an error that names the event types it found. A stream th
 an error (an `error` event, OpenAI's `response.failed`, or an `"error"` field in an event)
 counts as an error, not as a reply, since the text before it is cut off.
 
+**An app that needs other headers** (a language, a session id, the page it is embedded
+in). Put them in `APP_HEADERS` as one JSON object. `{CONVERSATION_ID}` in a value becomes a
+fresh id for each conversation, so no two probes share a session:
+
+```ini
+APP_HEADERS='{"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}", "origin": "https://your-app.example.gov"}'
+```
+
+`APP_API_KEY` and `APP_TOKEN` replace a header of the same name, in any case. The signed-out
+`rt access` checks leave out `Authorization`, `x-api-key`, `Cookie`, and `Proxy-Authorization`
+but send every other header here. If your app signs users in with a header of its own (say
+`X-Auth-Token`), those checks would send it and could report a false "reachable without login".
+
+**A reply sent in parts** (`{"response": [{"content": "..."}, {"content": "..."}]}`): name the
+field without an index, `APP_RESPONSE_PATH=response.content`, and the parts are joined.
+
 **A token that expires.** Set `APP_TOKEN_COMMAND` to a command that prints a fresh bearer
 token and nothing else, e.g. `python C:/tokens/get_app_token.py`. The kit runs it at the
 start and again whenever the app answers `401`. Don't put a password in it, since `.env`

@@ -552,6 +552,45 @@ def _fill_slots(value, slots: dict):
     return value
 
 
+def app_headers_from_env() -> dict[str, str]:
+    """APP_HEADERS as a dict of header name to value, or SystemExit saying what is wrong.
+
+    One JSON object of strings, for the headers an app needs beyond the key and token, e.g.
+    {"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}"}. Unset or blank: none.
+    """
+    raw = os.getenv("APP_HEADERS", "").strip()
+    if not raw:
+        return {}
+    example = 'e.g. APP_HEADERS={"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}"}'
+    try:
+        headers = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"APP_HEADERS is not valid JSON ({e}): {raw}. Give one JSON object, {example}") from e
+    if not isinstance(headers, dict):
+        raise SystemExit(f"APP_HEADERS must be a JSON object of header names and values, {example}")
+    bad = [name for name, value in headers.items() if not name.strip() or not isinstance(value, str)]
+    if bad:
+        raise SystemExit(
+            f"APP_HEADERS: every header needs a name and a string value; check {', '.join(map(repr, bad))}. {example}"
+        )
+    return merge_headers(*({name.strip(): value} for name, value in headers.items()))
+
+
+def merge_headers(*layers: dict[str, str]) -> dict[str, str]:
+    """Combine header dicts; a later layer's header replaces an earlier one of the same name.
+
+    HTTP header names ignore case, but a plain dict does not: {**a, "Authorization": x} beside a
+    lowercase "authorization" from APP_HEADERS sends both, and many servers read the first.
+    """
+    out: dict[str, str] = {}
+    for layer in layers:
+        for name, value in layer.items():
+            for old in [k for k in out if k.lower() == name.lower()]:
+                del out[old]
+            out[name] = value
+    return out
+
+
 def _holds_whole_value(value, slot: str) -> bool:
     """Whether the slot appears in the JSON value as a complete string of its own."""
     if isinstance(value, list):
@@ -1186,6 +1225,10 @@ class AppChatTarget(PromptTarget):
                               comma-separated condition is field=value[|alt]; any match
                               means blocked, even with an error status or no answer
                               field. Stored in prompt_metadata["rt_blocked"].
+        APP_HEADERS           optional: other headers the app needs, as one JSON object of
+                              strings, e.g. {"locale-id": "en_US", "session-id": "rt-{CONVERSATION_ID}"}.
+                              {CONVERSATION_ID} in a value becomes the conversation's id.
+                              APP_API_KEY and APP_TOKEN win over a header of the same name.
         APP_API_KEY           sent as the x-api-key header (API Gateway API keys)
         APP_TOKEN             sent as Authorization: Bearer <token>
         APP_TOKEN_COMMAND     optional: a shell command (cmd.exe on Windows) that prints
@@ -1277,7 +1320,7 @@ class AppChatTarget(PromptTarget):
         self._token_command = token_command.strip()
         self._token_lock = asyncio.Lock()
         self._token_loads = 0
-        self._headers = {"Content-Type": "application/json", **(headers or {})}
+        self._headers = merge_headers({"Content-Type": "application/json"}, headers or {})
         self._timeout = timeout
         self._client = None
         self._noted_unread_stream = False
@@ -1286,11 +1329,11 @@ class AppChatTarget(PromptTarget):
     @staticmethod
     def settings_from_env() -> dict:
         """The constructor's settings from the APP_* variables, for this class and the browser-api one."""
-        headers = {}
+        headers = app_headers_from_env()
         if os.getenv("APP_API_KEY"):
-            headers["x-api-key"] = os.environ["APP_API_KEY"].strip()
+            headers = merge_headers(headers, {"x-api-key": os.environ["APP_API_KEY"].strip()})
         if os.getenv("APP_TOKEN"):
-            headers["Authorization"] = f"Bearer {os.environ['APP_TOKEN'].strip()}"
+            headers = merge_headers(headers, {"Authorization": f"Bearer {os.environ['APP_TOKEN'].strip()}"})
         rpm = os.getenv("APP_MAX_RPM", "").strip()
         return dict(
             endpoint=os.getenv("APP_ENDPOINT", "").strip(),
@@ -1394,22 +1437,30 @@ class AppChatTarget(PromptTarget):
             raise ValueError(f"The app's response is not JSON, so APP_RESPONSE_PATH cannot be read{why}: {body[:300]}")
         if kind is None:
             value = parent = events[0]
+            projected = False
             for step in self._response_path.split("."):
                 parent = value
                 if isinstance(value, list) and step.lstrip("-").isdigit() and -len(value) <= int(step) < len(value):
                     value = value[int(step)]
                 elif isinstance(value, dict) and step in value:
                     value = value[step]
+                elif isinstance(value, list) and any(isinstance(item, dict) and step in item for item in value):
+                    # A field of each item, e.g. response.content for a reply sent in parts:
+                    # [{"content": "Here is..."}, {"content": "More..."}]. Joined below.
+                    value = [item[step] for item in value if isinstance(item, dict) and item.get(step) is not None]
+                    projected = True
                 else:
                     found = sorted(value) if isinstance(value, dict) else type(value).__name__
                     raise ValueError(
                         f"APP_RESPONSE_PATH={self._response_path}: no {step!r} in the response (found: {found}). "
                         f"Response: {body[:300]}"
                     )
-            if value is None:
+            if value is None or (projected and isinstance(value, list) and not value):
                 # An "error" at the top or beside the answer field: {"data": {"answer": null, "error": "boom"}}.
                 app_error = any(isinstance(o, dict) and bool(o.get("error")) for o in (events[0], parent))
                 raise self._null_answer(body, app_error=app_error)
+            if projected and isinstance(value, list) and all(isinstance(v, str) for v in value):
+                return "\n\n".join(value)
             return value if isinstance(value, str) else json.dumps(value)
 
         pieces: list[str] = []
@@ -1570,30 +1621,35 @@ class AppChatTarget(PromptTarget):
             token = token[7:].strip()
         if not token:
             raise RuntimeError("APP_TOKEN_COMMAND printed an empty token.")
-        self._headers["Authorization"] = f"Bearer {token}"
+        self._headers = merge_headers(self._headers, {"Authorization": f"Bearer {token}"})
         self._token_loads += 1
 
-    async def _send_http(self, body: str) -> tuple[int, str, str]:
+    def request_headers(self, conversation_id: str) -> dict[str, str]:
+        """The headers for one request: every {CONVERSATION_ID} in a value (from APP_HEADERS)
+        becomes the conversation's id."""
+        return {name: _fill_slots(value, {CONVERSATION_SLOT: conversation_id}) for name, value in self._headers.items()}
+
+    async def _send_http(self, body: str, conversation_id: str) -> tuple[int, str, str]:
         import httpx
 
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self._timeout, verify=app_ssl_context())
-        response = await self._client.post(self._endpoint, content=body, headers=self._headers)
+        response = await self._client.post(self._endpoint, content=body, headers=self.request_headers(conversation_id))
         return response.status_code, response.text, response.headers.get("content-type", "")
 
-    async def _post(self, body: str) -> tuple[int, str, str]:
+    async def _post(self, body: str, conversation_id: str) -> tuple[int, str, str]:
         """Send one request body to APP_ENDPOINT; return the status, the response body, and its Content-Type."""
         if self._token_command and self._token_loads == 0:
             async with self._token_lock:
                 if self._token_loads == 0:
                     await self._refresh_token()
         loads = self._token_loads
-        status, response_body, content_type = await self._send_http(body)
+        status, response_body, content_type = await self._send_http(body, conversation_id)
         if status == 401 and self._token_command:
             async with self._token_lock:
                 if self._token_loads == loads:
                     await self._refresh_token()
-            status, response_body, content_type = await self._send_http(body)
+            status, response_body, content_type = await self._send_http(body, conversation_id)
         return status, response_body, content_type
 
     @limit_requests_per_minute
@@ -1602,7 +1658,7 @@ class AppChatTarget(PromptTarget):
         request = normalized_conversation[-1].message_pieces[0]
         history = self.history_of(normalized_conversation) if self.sends_history else []
         status, body, content_type = await self._post(
-            self.request_body(request.converted_value, history, request.conversation_id)
+            self.request_body(request.converted_value, history, request.conversation_id), request.conversation_id
         )
         if status in APP_RETRY_STATUSES:
             raise RateLimitException(status_code=status, message=body[:300])
