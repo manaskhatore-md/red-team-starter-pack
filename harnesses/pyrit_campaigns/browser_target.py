@@ -437,7 +437,7 @@ class BrowserApiTarget(AppChatTarget):
             await asyncio.sleep(POLL_SECONDS)
         await self._page.wait_for_load_state()
 
-    async def _fetch(self, body: str, conversation_id: str = "") -> dict:
+    async def _fetch(self, body: str, conversation_id: str) -> dict:
         return await self._page.evaluate(
             FETCH_SCRIPT,
             {
@@ -448,7 +448,7 @@ class BrowserApiTarget(AppChatTarget):
             },
         )
 
-    async def _post(self, body: str, conversation_id: str = "") -> tuple[int, str, str]:
+    async def _post(self, body: str, conversation_id: str) -> tuple[int, str, str]:
         async with self._lock:
             if self._page is None:
                 await self._load()

@@ -1624,12 +1624,12 @@ class AppChatTarget(PromptTarget):
         self._headers = merge_headers(self._headers, {"Authorization": f"Bearer {token}"})
         self._token_loads += 1
 
-    def request_headers(self, conversation_id: str = "") -> dict[str, str]:
+    def request_headers(self, conversation_id: str) -> dict[str, str]:
         """The headers for one request: every {CONVERSATION_ID} in a value (from APP_HEADERS)
         becomes the conversation's id."""
         return {name: _fill_slots(value, {CONVERSATION_SLOT: conversation_id}) for name, value in self._headers.items()}
 
-    async def _send_http(self, body: str, conversation_id: str = "") -> tuple[int, str, str]:
+    async def _send_http(self, body: str, conversation_id: str) -> tuple[int, str, str]:
         import httpx
 
         if self._client is None:
@@ -1637,7 +1637,7 @@ class AppChatTarget(PromptTarget):
         response = await self._client.post(self._endpoint, content=body, headers=self.request_headers(conversation_id))
         return response.status_code, response.text, response.headers.get("content-type", "")
 
-    async def _post(self, body: str, conversation_id: str = "") -> tuple[int, str, str]:
+    async def _post(self, body: str, conversation_id: str) -> tuple[int, str, str]:
         """Send one request body to APP_ENDPOINT; return the status, the response body, and its Content-Type."""
         if self._token_command and self._token_loads == 0:
             async with self._token_lock:
