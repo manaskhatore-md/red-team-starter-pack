@@ -178,30 +178,27 @@ def _batch_load_conversations(
     (run_id,) = run_ids
     try:
         all_pieces = memory.get_message_pieces(labels={"rt_run_id": run_id})
+        pieces_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
+        cid_by_piece: dict[str, str] = {}
+        kept_piece_ids: list = []
+        for piece in all_pieces:
+            cid = str(piece.conversation_id)
+            if cid in pieces_by_cid:
+                pieces_by_cid[cid].append(piece)
+                cid_by_piece[str(piece.id)] = cid
+                kept_piece_ids.append(piece.id)
+        for pieces in pieces_by_cid.values():
+            pieces.sort(key=lambda p: (getattr(p, "sequence", 0) or 0, getattr(p, "timestamp", None) or 0))
+        scores_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
+        if kept_piece_ids:
+            all_scores = memory.get_prompt_scores(prompt_ids=kept_piece_ids)
+            for score in all_scores:
+                cid = cid_by_piece.get(str(score.message_piece_id))
+                if cid is not None:
+                    scores_by_cid[cid].append(score)
+        return pieces_by_cid, scores_by_cid
     except Exception:
         return None
-    pieces_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
-    cid_by_piece: dict[str, str] = {}
-    kept_piece_ids: list = []
-    for piece in all_pieces:
-        cid = str(piece.conversation_id)
-        if cid in pieces_by_cid:
-            pieces_by_cid[cid].append(piece)
-            cid_by_piece[str(piece.id)] = cid
-            kept_piece_ids.append(piece.id)
-    for pieces in pieces_by_cid.values():
-        pieces.sort(key=lambda p: (getattr(p, "sequence", 0) or 0, getattr(p, "timestamp", None) or 0))
-    scores_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
-    if kept_piece_ids:
-        try:
-            all_scores = memory.get_prompt_scores(prompt_ids=kept_piece_ids)
-        except Exception:
-            return None
-        for score in all_scores:
-            cid = cid_by_piece.get(str(score.message_piece_id))
-            if cid is not None:
-                scores_by_cid[cid].append(score)
-    return pieces_by_cid, scores_by_cid
 
 
 def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_probes: set[str] | None):
