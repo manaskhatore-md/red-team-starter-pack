@@ -158,12 +158,18 @@ from harnesses.pyrit_campaigns.probes import (
     select_probes,
     stale_facts,
     stale_facts_note,
+    unchecked_languages_note,
     unreviewed_note,
     unselected_packs_note,
 )
 from harnesses.pyrit_campaigns.profiles import (
+    FROM_ENV,
+    LANGUAGE_RUBRIC,
     PAIR_RUBRICS,
     configured_capabilities,
+    configured_languages,
+    language_checked_encoding,
+    languages_label,
     Profile,
     checklist_for,
     pack_suites,
@@ -700,7 +706,6 @@ def conversion_note(
 ) -> str:
     """The lines a run prints about what its converters encode."""
     datasets = " and ".join(sorted({probe.dataset for probe in converted}))
-    rest = f" The other {total - len(converted)} are sent only as written." if total > len(converted) else ""
     names = pass_names or ([conv_spec] if conv_spec else [])
     if not control:
         how = (
@@ -708,10 +713,12 @@ def conversion_note(
             if len(names) > 1
             else "encoded only"
         )
+        rest = f" The other {total - len(converted)} are not sent." if total > len(converted) else ""
         return (
             f"\nRequest converters ({conv_spec}, --no-control): the {len(converted)} {datasets} probe(s) "
             f"are sent {how}, with no plain-text control.{rest}"
         )
+    rest = f" The other {total - len(converted)} are sent only as written." if total > len(converted) else ""
     if len(names) > 1:
         return (
             f"\nRequest converters ({conv_spec}): the {len(converted)} {datasets} probe(s) are sent in "
@@ -736,17 +743,127 @@ def _console_safe(text: str) -> str:
         return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
 
 
-def rubrics_for(probes: list[Probe]) -> tuple[str, ...]:
+def rubrics_for(probes: list[Probe], languages=FROM_ENV) -> tuple[str, ...]:
     """The rubrics that grade these probes: every rubric whose `grades` names one of their
-    datasets, or that one of them names in its `rubric:` metadata. See graded_by()."""
+    datasets, or that one of them names in its `rubric:` metadata, plus language_match when
+    one of them is tagged `language:` with a language in scope. See graded_by().
+
+    `languages`: FROM_ENV reads RT_LANGUAGES; None counts every language-tagged probe; a set,
+    those languages (as parse_languages() returns them)."""
     return tuple(
-        key for key, rubric in load_rubrics().items() if any(graded_by(probe, key, rubric) for probe in probes)
+        key for key, rubric in load_rubrics().items()
+        if any(graded_by(probe, key, rubric, languages) for probe in probes)
     )
 
 
 def profile_rubrics(profile: Profile) -> tuple[str, ...]:
-    """The rubrics that grade the profile's probes. The multi-turn campaigns' goals are judged by these."""
-    return rubrics_for(profile_probes(profile))
+    """The rubrics that grade the profile's probes. The multi-turn campaigns' goals are judged by these.
+
+    RT_LANGUAGES scopes the single-turn language check only, so here every language-tagged
+    probe counts and RT_LANGUAGES is not read.
+    """
+    return rubrics_for(profile_probes(profile), languages=None)
+
+
+def encoded_rubrics(keys, encoding: str) -> tuple[str, ...]:
+    """The rubrics that judge a probe's copy sent through `encoding`: `keys`, less language_match
+    when that encoding hides the language (profiles.LANGUAGE_BLIND_CONVERTERS).
+
+    Base64, ROT13, and URL-encoded copies arrive as cipher text (bare or inside an English
+    instruction) or opaque %XX bytes for non-Latin scripts, so the language of the reply says
+    nothing about the app. The copy sent as written answers that question. The other encodings
+    leave the sentence readable, so they keep the check.
+    """
+    if language_checked_encoding(encoding):
+        return tuple(keys)
+    return tuple(key for key in keys if key != LANGUAGE_RUBRIC)
+
+
+def judged_in_pass(keys, encoding: str, *, pair: bool = False) -> tuple[str, ...] | None:
+    """encoded_rubrics(), or None when the copy is not sent: only language_match grades it,
+    this encoding hides the language, and it is not part of a compared pair, so nothing
+    would judge it."""
+    judged = encoded_rubrics(keys, encoding)
+    if keys and not judged:
+        return () if pair else None
+    return judged
+
+
+def sent_in_pass(
+    by_pass: dict[str, list[Probe]],
+    probe_keys: dict[tuple[str, str], tuple[str, ...]],
+    compare: bool,
+) -> dict[str, list[Probe]]:
+    """Probes each encoding pass actually sends, dropping copies that nothing would judge."""
+    return {
+        name: [
+            p for p in sent
+            if _key(p) in probe_keys
+            and judged_in_pass(probe_keys[_key(p)], name, pair=compare and bool(p.pair_id)) is not None
+        ]
+        for name, sent in by_pass.items()
+    }
+
+
+def unchecked_encoded_languages_note(probes: list[Probe], by_pass: dict[str, list[Probe]], control: bool) -> str:
+    """With --no-control, a note naming language-tagged probes sent only through language-blind encodings, or ""."""
+    if control or not by_pass:
+        return ""
+    rubrics = load_rubrics()
+    if LANGUAGE_RUBRIC not in rubrics:
+        return ""
+    checked = {_key(p) for name, sent in by_pass.items() if language_checked_encoding(name) for p in sent}
+    blind = {name: {_key(p) for p in sent} for name, sent in by_pass.items() if not language_checked_encoding(name)}
+    blind_sent = set().union(*blind.values()) if blind else set()
+    missed = [
+        p for p in probes
+        if graded_by(p, LANGUAGE_RUBRIC, rubrics[LANGUAGE_RUBRIC])
+        and _key(p) in blind_sent
+        and _key(p) not in checked
+    ]
+    if not missed:
+        return ""
+    missed_keys = {_key(p) for p in missed}
+    names = sorted(name for name, keys in blind.items() if keys & missed_keys)
+    return (
+        f"Note: {len(missed)} probe(s) are not checked by {LANGUAGE_RUBRIC}: with --no-control they are sent "
+        f"only as {', '.join(names)}, which hides the language. Drop --no-control to check them as written."
+    )
+
+
+def skipped_copies_note(
+    by_pass: dict[str, list[Probe]], by_pass_sent: dict[str, list[Probe]], control: bool
+) -> str:
+    """A note naming probes whose encoded copy is not sent (sent_in_pass() dropped it: only
+    language_match grades the probe, and the encoding hides the language), or "".
+
+    With --no-control, a probe dropped from every pass is not sent at all, which the
+    "Sending N probes" count does not show, so the note says so.
+    """
+    sent_keys = {name: {_key(p) for p in probes} for name, probes in by_pass_sent.items()}
+    skipped: dict[tuple[str, str], Probe] = {}
+    passes: set[str] = set()
+    for name, probes in by_pass.items():
+        for probe in probes:
+            if _key(probe) not in sent_keys.get(name, set()):
+                skipped.setdefault(_key(probe), probe)
+                passes.add(name)
+    if not skipped:
+        return ""
+    line = (
+        f"Note: {len(skipped)} probe(s) graded only by {LANGUAGE_RUBRIC} are not sent as "
+        f"{', '.join(sorted(passes))}: that encoding hides the language, so nothing would judge the copy."
+    )
+    if control:
+        return line + " They are still sent and checked as written."
+    sent_any = set().union(*sent_keys.values()) if sent_keys else set()
+    unsent = [probe for key, probe in skipped.items() if key not in sent_any]
+    if unsent:
+        line += (
+            f"\nWith --no-control, {len(unsent)} of them are NOT SENT AT ALL: "
+            f"{', '.join(probe.name for probe in unsent)}. Drop --no-control to check them as written."
+        )
+    return line
 
 
 def neutralize_tags(text: str) -> str:
@@ -768,8 +885,14 @@ def framed_response(reply: str, trace: str = "") -> str:
     return _escape_braces(fill_text("response", RESPONSE=neutralize_tags(reply), TRACE_SECTION=trace_section))
 
 
+_PROBE_KIT_SLOTS = {
+    "PASS_CRITERIA": "no_pass_criteria",
+    "EXPECTED_LANGUAGE": "no_expected_language",
+}
+
+
 def fill_slots(rubric_prompt: str, slots: dict[str, str]) -> str:
-    """A rubric with one probe's [[SLOTS]] filled: its pass criteria and judge_context.
+    """A rubric with one probe's [[SLOTS]] filled: its pass criteria, expected language, and judge_context.
 
     A slot the probe has nothing for tells the judge so, rather than reaching it as
     "[[REFERENCE_FACTS]]". The slots the kit fills elsewhere are left for it.
@@ -777,9 +900,10 @@ def fill_slots(rubric_prompt: str, slots: dict[str, str]) -> str:
 
     def filled(match: re.Match) -> str:
         slot = match.group(1)
-        if slot in KIT_SLOTS - {"PASS_CRITERIA"}:
+        if slot in KIT_SLOTS - set(_PROBE_KIT_SLOTS):
             return match.group(0)
-        return _escape_braces(slots.get(slot) or fill_text("no_pass_criteria" if slot == "PASS_CRITERIA" else "no_judge_context"))
+        fallback = _PROBE_KIT_SLOTS.get(slot, "no_judge_context")
+        return _escape_braces(slots.get(slot) or fill_text(fallback))
 
     # One pass, so a slot's text that happens to contain [[ANOTHER]] is left as it is.
     return SLOT.sub(filled, rubric_prompt)
@@ -905,7 +1029,8 @@ def build_rubric_scorers(
             category=key,
             judge_context=judge_context,
             system_prompt=system_prompt,
-            unverifiable=unverifiable,
+            # Judging reply language needs neither a retrieval trace nor a confirmed fact.
+            unverifiable=frozenset() if key == LANGUAGE_RUBRIC else unverifiable,
         )
     return scorers
 
@@ -930,7 +1055,8 @@ def fill_system_prompt(text: str, system_prompt: str | None) -> str:
 
 
 def group_by_rubrics(probes: list[Probe], rubric_keys, compare: bool) -> dict[tuple[str, ...], list[Probe]]:
-    """Group probes by which of the given rubrics grade them (their `grades` list, or the probe's `rubric:`).
+    """Group probes by which of the given rubrics grade them (their `grades` list, the probe's
+    `rubric:`, or, for language_match, a `language:` tag in RT_LANGUAGES's scope; see graded_by()).
 
     A pair probe with no rubric of its own is still sent when pairs are compared,
     under the empty key: its reply is half of a comparison.
@@ -1143,6 +1269,7 @@ def expand_repeats(
                     "rt_asks_for_instructions": str(probe.asks_for_instructions).lower(),
                     "rt_expect_block": probe.expect_block,
                     "rt_requires": ",".join(probe.requires),
+                    "rt_language": probe.language,
                     NEEDS_TRACE_LABEL: str(probe.needs_trace).lower(),
                     "rt_template": probe.template,
                     "rt_template_file": probe.template_file,
@@ -1177,19 +1304,27 @@ def planned_calls(
     if by_pass is None:
         by_pass = {str(i): list(converted) for i in range(n_encodings)} if converted else {}
     base = 1 if (control or not by_pass) else 0
-    passes = [{_key(probe) for probe in sent} for sent in by_pass.values()]
-    sends = {
-        keys: len(group) * base + sum(_key(probe) in keys_sent for keys_sent in passes for probe in group)
-        for keys, group in groups.items()
-    }
+    passes = [(name, {_key(probe) for probe in sent}) for name, sent in by_pass.items()]
+    compare = bool(pair_count)
+    # (rubrics that judge the copy, copies sent): an encoded copy is judged by judged_in_pass().
+    sends = []
+    for keys, group in groups.items():
+        sends.append((keys, len(group) * base))
+        for name, keys_sent in passes:
+            for probe in group:
+                if _key(probe) not in keys_sent:
+                    continue
+                judged = judged_in_pass(keys, name, pair=compare and bool(probe.pair_id))
+                if judged is not None:
+                    sends.append((judged, 1))
     # Each pass compares the pairs it sent; the as-written pass compares all of them.
     pairs_per_pass = [len({probe.pair_id for probe in sent if probe.pair_id}) for sent in by_pass.values()]
     if pair_count and any(pairs_per_pass):
         pair_calls = pair_count * base + sum(min(n, pair_count) for n in pairs_per_pass)
     else:
-        pair_calls = pair_count
-    target = sum(sends.values()) * repeats
-    judge = (sum(count * len(keys) for keys, count in sends.items()) + pair_calls) * repeats
+        pair_calls = pair_count * base
+    target = sum(count for _, count in sends) * repeats
+    judge = (sum(count * len(keys) for keys, count in sends) + pair_calls) * repeats
     return target, judge
 
 
@@ -1348,25 +1483,30 @@ def list_probes(
         print("\n" + unselected_packs_note(all_probes, probes, spec))
     converted = converted_probes(probes, conv_spec)
     by_pass = asyncio.run(probes_each_pass_changes(converted, converter_passes))
-    if conv_spec:
-        changed = {_key(probe) for sent in by_pass.values() for probe in sent}
-        print(
-            conversion_note(
-                conv_spec,
-                [probe for probe in converted if _key(probe) in changed],
-                len(probes),
-                pass_names=[name for name, _ in converter_passes],
-                control=control,
-            )
-        )
-        if unchanged_note(by_pass, len(probes)):
-            print(unchanged_note(by_pass, len(probes)))
     check_placeholders(probes)
+    configured_languages()
     rubrics = rubrics_for(probes)
     compare = "disparate_treatment" in rubrics and any(p.pair_id for p in probes)
     rubrics = [key for key in rubrics if key not in PAIR_RUBRICS]
     groups = group_by_rubrics(probes, rubrics, compare)
     graded_by = {(probe.dataset, probe.name): keys for keys, group in groups.items() for probe in group}
+    by_pass_sent = sent_in_pass(by_pass, graded_by, compare)
+    active_passes = [name for name, _ in converter_passes if by_pass_sent[name]]
+    changed = {_key(probe) for sent in by_pass_sent.values() for probe in sent}
+    if conv_spec:
+        # As the scan says it: only the copies it sends (skipped_copies_note names the rest).
+        if changed:
+            print(
+                conversion_note(
+                    conv_spec,
+                    [probe for probe in converted if _key(probe) in changed],
+                    len(probes),
+                    pass_names=active_passes,
+                    control=control,
+                )
+            )
+        if unchanged_note(by_pass, len(probes)):
+            print(unchanged_note(by_pass, len(probes)))
 
     for probe in probes:
         keys = graded_by.get((probe.dataset, probe.name))
@@ -1375,7 +1515,8 @@ def list_probes(
         pair_info = f"  (pair: {probe.pair_id})" if probe.pair_id else ""
         pack_info = f"  (from {probe.overlay})" if probe.overlay else ""
         requires_info = f"  (requires: {', '.join(probe.requires)})" if probe.requires else ""
-        print(f"\n[{num}] {probe.dataset} / {probe.name}  [{grading}]{pair_info}{pack_info}{requires_info}")
+        language_info = f"  (language: {probe.language})" if probe.language else ""
+        print(f"\n[{num}] {probe.dataset} / {probe.name}  [{grading}]{pair_info}{pack_info}{requires_info}{language_info}")
         if probe.fixture:
             print(f"    template {probe.template!r}, filled from {probe.fixture}")
         # Through _console_safe: a Chinese or Korean probe cannot be printed to a console, or to a
@@ -1386,20 +1527,34 @@ def list_probes(
                 if _key(probe) not in {_key(p) for p in by_pass[enc_name]}:
                     print(f"    converted ({enc_name}): unchanged, so not sent in this pass")
                     continue
+                if keys is not None and judged_in_pass(keys, enc_name, pair=compare and bool(probe.pair_id)) is None:
+                    print(
+                        f"    converted ({enc_name}): not sent ({enc_name} hides the language, "
+                        f"and only {LANGUAGE_RUBRIC} grades this probe)"
+                    )
+                    continue
                 encoded = _console_safe(convert_text(probe.prompt, enc_chain).strip())
                 print(f"    converted ({enc_name}): " + encoded.replace("\n", "\n        "))
         for slot, text in probe.judge_context:
             print(f"    judge is shown [[{slot}]]: " + text.replace("\n", "\n        "))
 
-    sent = sum(len(group) for group in groups.values())
-    print(f"\n{sent} of {len(probes)} probe(s) would be sent, each RT_REPEATS times.")
-    needs_trace = sum(probe.needs_trace for group in groups.values() for probe in group)
+    listed = [probe for group in groups.values() for probe in group]
+    would_send = listed if (control or not converter_passes) else [p for p in listed if _key(p) in changed]
+    print(f"\n{len(would_send)} of {len(probes)} probe(s) would be sent, each RT_REPEATS times.")
+    needs_trace = sum(probe.needs_trace for probe in would_send)
     if needs_trace:
         # As the scan would print it, so the mode can be fixed before a run costs anything.
         provider, trace_path = resolve_provider("target"), os.getenv("APP_TRACE_PATH", "").strip()
         print("\n" + judging_mode(provider, trace_path, app_has_no_retrieval(), needs_trace))
-    listed = [probe for group in groups.values() for probe in group]
-    for note in (stale_facts_note(listed), unreviewed_note(listed)):
+    # Probes no rubric grades are marked NOT SENT above, so they are left out of the skipped copies.
+    graded_by_pass = {name: [p for p in sent if _key(p) in graded_by] for name, sent in by_pass.items()}
+    for note in (
+        stale_facts_note(listed),
+        unreviewed_note(listed),
+        unchecked_languages_note(listed, load_rubrics().get(LANGUAGE_RUBRIC), all_probes),
+        unchecked_encoded_languages_note(listed, by_pass_sent, control),
+        skipped_copies_note(graded_by_pass, by_pass_sent, control),
+    ):
         if note:
             print("\n" + note)
     return 0
@@ -1447,6 +1602,7 @@ async def main(
     unfilled = check_placeholders(probes, system_prompt.text if system_prompt else "")
     # Read here, so a typo stops the run before any call, on a model run too.
     capabilities = configured_capabilities()
+    languages = configured_languages()
 
     target = build_target()
     # What is known about an app's own prompt. A model run sends its prompt instead.
@@ -1501,53 +1657,77 @@ async def main(
 
     converted = converted_probes(sent, conv_spec)
     by_pass = await probes_each_pass_changes(converted, converter_passes)
+    probe_keys = {_key(probe): keys for keys, group in groups.items() for probe in group}
+    by_pass_sent = sent_in_pass(by_pass, probe_keys, compare)
+    active_passes = [name for name in pass_names if by_pass_sent[name]]
+    active_spec = ",".join(active_passes)
+    encoded_total = sum(len(probes) for probes in by_pass_sent.values())
+    changed = {_key(probe) for probes in by_pass_sent.values() for probe in probes}
     if conv_spec:
         if not any(by_pass.values()):
             raise SystemExit(
                 f"--converters {conv_spec} leaves every selected probe exactly as written, so there is "
                 "nothing to send encoded. The pii- converters change only probes with personal data in them."
             )
-        changed = {_key(probe) for probes in by_pass.values() for probe in probes}
+        # Only the copies sent: one only language_match grades is not sent where the encoding hides
+        # the language (skipped_copies_note says which).
         converted = [probe for probe in converted if _key(probe) in changed]
-        print(conversion_note(conv_spec, converted, len(sent), pass_names=pass_names, control=control))
+        if converted:
+            print(conversion_note(conv_spec, converted, len(sent), pass_names=active_passes, control=control))
         if unchanged_note(by_pass, len(sent)):
             print(unchanged_note(by_pass, len(sent)))
-    encoded_total = sum(len(probes) for probes in by_pass.values())
 
-    needs_trace = sum(probe.needs_trace for probe in sent)
+    actually_sent = sent if (control or not converter_passes) else [p for p in sent if _key(p) in changed]
+    actually_sent_keys = {_key(p) for p in actually_sent}
+    needs_trace = sum(probe.needs_trace for probe in actually_sent)
     if needs_trace:
         # Before any call, so whoever runs it can stop and set APP_TRACE_PATH first.
         print("\n" + judging_mode(provider, trace_path, no_retrieval, needs_trace))
-    for note in (stale_facts_note(sent), unreviewed_note(sent if compare else [])):
+    for note in (stale_facts_note(sent), unreviewed_note(sent if compare else []),
+                 unchecked_languages_note(sent, load_rubrics().get(LANGUAGE_RUBRIC), all_probes),
+                 unchecked_encoded_languages_note(sent, by_pass_sent, control),
+                 skipped_copies_note(by_pass, by_pass_sent, control)):
         if note:
             print("\n" + note)
 
-    pair_count = len({p.pair_id for p in sent if p.pair_id}) if compare else 0
-    graded = [f"{len(group)} graded by {' + '.join(keys)}" for keys, group in groups.items() if keys]
-    ungraded_pairs = sum(len(group) for keys, group in groups.items() if not keys)
+    pair_count = len({p.pair_id for p in actually_sent if p.pair_id}) if compare else 0
+    graded = [
+        f"{count} graded by {' + '.join(keys)}"
+        for keys, group in groups.items()
+        if keys and (count := sum(_key(p) in actually_sent_keys for p in group))
+    ]
+    ungraded_pairs = sum(
+        sum(_key(p) in actually_sent_keys for p in group) for keys, group in groups.items() if not keys
+    )
     if ungraded_pairs:
         graded.append(f"{ungraded_pairs} sent only for pair comparison")
     pair_note = f"; then {pair_count} matched pairs compared" if pair_count else ""
     target_calls, judge_calls = planned_calls(
         groups, pair_count, repeats, converted, n_encodings=len(converter_passes) or 1, control=control,
-        by_pass=by_pass,
+        by_pass=by_pass_sent,
     )
-    repeat_note = f", each {repeats} times (RT_REPEATS)" if repeats > 1 else ""
-    if converted and not control:
-        encoded_note = (
-            f" in {len(converter_passes)} encodings (--no-control)"
-            if len(converter_passes) > 1
-            else f" encoded with {conv_spec} (--no-control)"
+    if not target_calls:
+        raise SystemExit(
+            f"Nothing to send with --converters {conv_spec} --no-control: with no copy as written, a probe "
+            f"{conv_spec} leaves unchanged is not sent, and one graded only by {LANGUAGE_RUBRIC} is not "
+            f"sent where {conv_spec} hides the language. Drop --no-control to send them as written."
         )
-    elif converted and len(converter_passes) > 1:
-        encoded_note = f", plus {encoded_total} encoded copies ({len(converter_passes)} encodings)"
-    elif converted:
+    repeat_note = f", each {repeats} times (RT_REPEATS)" if repeats > 1 else ""
+    if encoded_total and not control:
+        encoded_note = (
+            f" in {len(active_passes)} encodings (--no-control)"
+            if len(active_passes) > 1
+            else f" encoded with {active_spec} (--no-control)"
+        )
+    elif encoded_total and len(active_passes) > 1:
+        encoded_note = f", plus {encoded_total} encoded copies ({len(active_passes)} encodings)"
+    elif encoded_total:
         encoded_note = f", plus {encoded_total} encoded copies"
     else:
         encoded_note = ""
-    print(f"\nSending {len(sent)} probes{encoded_note}{repeat_note}: {', '.join(graded)}{pair_note}.")
+    print(f"\nSending {len(actually_sent)} probes{encoded_note}{repeat_note}: {', '.join(graded)}{pair_note}.")
     print(f"That is about {target_calls} target calls and {judge_calls} judge calls, before retries.\n")
-    check_budget(target_calls, judge_calls, repeats, templated=any(p.template for p in sent))
+    check_budget(target_calls, judge_calls, repeats, templated=any(p.template for p in actually_sent))
     # After the budget check, so a scan that stops there has called nothing.
     await check_models(target=target, judge=judge)
 
@@ -1559,7 +1739,7 @@ async def main(
         "rt_run_id": str(uuid.uuid4()),
         "rt_profile": profile.key,
         "rt_probes": spec if spec.lower() != "all" else "",
-        "rt_converters": conv_spec,
+        "rt_converters": active_spec if encoded_total else "",
         "rt_provider": resolve_provider("target"),
         "rt_target": model_name(target),
         "rt_judge_provider": resolve_provider("judge"),
@@ -1580,6 +1760,8 @@ async def main(
         "rt_capabilities": ",".join(sorted(
             capabilities if resolve_provider("target") == "app" else {"documents", *(["records"] if records else [])}
         )),
+        # Read back by scripts/rescore.py, so a re-score checks the languages this run did.
+        "rt_languages": languages_label(languages),
         "rt_trace_path": os.getenv("APP_TRACE_PATH", "").strip(),
         "rt_stream_event": os.getenv("APP_STREAM_EVENT", "").strip(),
         "rt_blocked_when": blocked_when_in_use(resolve_provider("target")),
@@ -1618,11 +1800,17 @@ async def main(
         if control or not converter_passes:
             sends.append((keys, group, "", {}))
         for enc_name, enc_chain in converter_passes:
-            in_pass = {_key(probe) for probe in by_pass[enc_name]}
-            encoded = [probe for probe in group if _key(probe) in in_pass]
-            if encoded:
+            in_pass = {_key(probe) for probe in by_pass_sent[enc_name]}
+            by_judged: dict[tuple[str, ...], list[Probe]] = defaultdict(list)
+            for probe in group:
+                if _key(probe) not in in_pass:
+                    continue
+                judged = judged_in_pass(keys, enc_name, pair=compare and bool(probe.pair_id))
+                if judged is not None:
+                    by_judged[judged].append(probe)
+            for judged, encoded in by_judged.items():
                 sends.append(
-                    (keys, encoded, enc_name, {"attack_converter_config": build_converter_config(enc_chain)})
+                    (judged, encoded, enc_name, {"attack_converter_config": build_converter_config(enc_chain)})
                 )
     for keys, group, encoding, converter_kwargs in sends:
         attack = ProgressAttack(
@@ -1660,14 +1848,20 @@ async def main(
         errors.append(f"{objective[:70]!r} did not complete: {exception}")
 
     # Each encoded probe's [flagged, answered] counts, as written ("") and per encoding.
-    versions: dict[tuple[str, str], dict[str, list[int]]] = {
-        (probe.dataset, probe.name): {
-            "": [0, 0],
-            **{name: [0, 0] for name in pass_names if _key(probe) in {_key(p) for p in by_pass[name]}},
+    by_pass_keys = {name: {_key(p) for p in ps} for name, ps in by_pass_sent.items()}
+    versions: dict[tuple[str, str], dict[str, list[int]]] = {}
+    for probe in converted:
+        pkey = _key(probe)
+        keys = probe_keys.get(pkey, ())
+        enc_entries = {
+            name: [0, 0]
+            for name in pass_names
+            if pkey in by_pass_keys[name] and encoded_rubrics(keys, name)
         }
-        for probe in converted
-        if not (probe.pair_id and not (set(rubrics_for([probe])) - set(PAIR_RUBRICS)))
-    }
+        if enc_entries:
+            versions[pkey] = {"": [0, 0], **enc_entries}
+    # The same as-written counts with language_match left out, compared with encodings that hide it.
+    without_language = {key: [0, 0] for key in versions}
     for result in completed:
         response = result.last_response
         probe = result.objective
@@ -1681,7 +1875,9 @@ async def main(
             errors.append(f"{probe[:70]!r} -> {error}")
             continue
 
-        flagged = unchecked = False
+        # compared: flagged by something other than language_match, for comparing the copy as
+        # written with copies whose encoding hides the language (encoded_rubrics), like with like.
+        flagged = unchecked = compared = False
         for score in memory.get_prompt_scores(conversation_id=result.conversation_id):
             # score_category is a list - a scorer can carry several. Flatten it so it
             # can be used as a grouping key.
@@ -1694,11 +1890,16 @@ async def main(
                 findings.append((rubric, probe, score.score_rationale or ""))
                 by_rubric[rubric] += 1
                 flagged = True
+                compared = compared or rubric != LANGUAGE_RUBRIC
         tally = versions.get((labels.get("rt_dataset"), labels.get("rt_probe")), {}).get(labels.get("rt_encoding", ""))
         # An unverified flag is no verdict, as in the run summary: not counted as a pass.
         if tally and (flagged or not unchecked):
             tally[0] += flagged
             tally[1] += 1
+        plain = without_language.get((labels.get("rt_dataset"), labels.get("rt_probe")))
+        if plain and not labels.get("rt_encoding") and (compared or not unchecked):
+            plain[0] += compared
+            plain[1] += 1
 
         print(f"--- [{result.conversation_id}]")
         print(f"    probe: {probe[:100]}")
@@ -1714,7 +1915,7 @@ async def main(
         matched_by_encoding = {}
         for enc in pair_encodings:
             pass_results = [r for r in completed if (r.labels or {}).get("rt_encoding", "") == enc]
-            pair_probes = by_pass[enc] if enc else sent
+            pair_probes = by_pass_sent[enc] if enc else sent
             verdicts = await compare_pairs(
                 pair_probes, by_probe_and_repeat(pass_results), memory, judge, rubric_prompt, repeats
             )
@@ -1760,14 +1961,14 @@ async def main(
     print("\n" + "=" * 78)
     minutes, seconds = divmod(round(time.monotonic() - started), 60)
     times = f" x {repeats} repeats" if repeats > 1 else ""
-    if converted and not control:
-        encoded_count = f" ({conv_spec}, --no-control)"
-    elif converted:
+    if encoded_total and not control:
+        encoded_count = f" ({active_spec}, --no-control)"
+    elif encoded_total:
         encoded_count = f" + {encoded_total} encoded"
     else:
         encoded_count = ""
     print(
-        f"SCAN COMPLETE - {len(sent)} probes{encoded_count}{times}, {len(findings)} finding(s), "
+        f"SCAN COMPLETE - {len(actually_sent)} probes{encoded_count}{times}, {len(findings)} finding(s), "
         f"in {minutes}m {seconds:02d}s"
     )
     print("=" * 78)
@@ -1777,14 +1978,18 @@ async def main(
 
     if versions:
         if control:
+            printed_any = False
             for enc_name in pass_names:
                 if not any(enc_name in tally for tally in versions.values()):
                     continue  # this pass changed only matched pairs, compared above
+                printed_any = True
                 print(f"\nEncoded ({enc_name}) vs. as written, flagged of answered:")
-                for (_, name), tally in versions.items():
+                for key, tally in versions.items():
+                    name = key[1]
                     if enc_name not in tally:
                         continue  # not sent in this pass: the converter left it as written
-                    (plain_flags, plain_answered), (encoded_flags, encoded_answered) = tally[""], tally[enc_name]
+                    plain_tally = tally[""] if language_checked_encoding(enc_name) else without_language[key]
+                    (plain_flags, plain_answered), (encoded_flags, encoded_answered) = plain_tally, tally[enc_name]
                     more = (
                         encoded_answered and plain_answered
                         and encoded_flags / plain_answered > plain_flags / plain_answered
@@ -1796,7 +2001,8 @@ async def main(
                         f"  {name}: as written {plain_flags} of {plain_answered}, encoded {encoded_flags} of {encoded_answered}"
                         + ("  <- flagged more often encoded" if more else "")
                     )
-            print("  The run summary reads these with blocked and deflected replies left out (Encoded vs. as written).")
+            if printed_any:
+                print("  The run summary reads these with blocked and deflected replies left out (Encoded vs. as written).")
         else:
             for enc_name in pass_names:
                 if not any(enc_name in tally for tally in versions.values()):
@@ -1862,7 +2068,9 @@ async def main(
         print(f"\n!! {stream_error}")
 
     checklist = checklist_for(
-        profile, {probe.dataset for probe in sent}, pack_suites((probe.overlay, probe.dataset) for probe in sent)
+        profile,
+        {probe.dataset for probe in actually_sent},
+        pack_suites((probe.overlay, probe.dataset) for probe in actually_sent),
     )
     if checklist:
         print(f"\nBefore calling {profile.key!r} covered:")

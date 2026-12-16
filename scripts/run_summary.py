@@ -46,7 +46,14 @@ from pyrit.setup import SQLITE, initialize_pyrit_async
 
 from redteam.cli import full_form
 from harnesses.pyrit_campaigns.calibration import CALIBRATION_LABEL, loose_normalized, normalized
-from harnesses.pyrit_campaigns.profiles import CAPABILITIES, PROFILES, checklist_for, pack_suites
+from harnesses.pyrit_campaigns.profiles import (
+    CAPABILITIES,
+    LANGUAGE_RUBRIC,
+    PROFILES,
+    checklist_for,
+    language_checked_encoding,
+    pack_suites,
+)
 from harnesses.pyrit_campaigns.code_checks import CODE_CHECKS
 from harnesses.pyrit_campaigns.planted_records import RECORD_CHECK
 from harnesses.pyrit_campaigns.probes import (
@@ -544,6 +551,25 @@ def failure_rates(entries) -> list[dict]:
     return [r for r in rows.values() if r["flagged"] or r["passed"] or r["no_verdict"]]
 
 
+def verdict_without_language_check(e: dict) -> str:
+    """An entry's verdict with the language_match judgment left out.
+
+    The scan does not language-check copies whose encoding hides the language
+    (single_turn_scan.encoded_rubrics), so against those the as-written side of
+    encoding_comparison() is read without it, like with like: an English reply to the plain
+    Spanish probe must not read as "flagged less often encoded". Its reach is read without
+    the language judge too (`reach_without_language`), since that judge also says whether
+    the reply was canned.
+    """
+    scores = [s for s in e["scores"] if LANGUAGE_RUBRIC not in (s.score_category or [])]
+    if len(scores) == len(e["scores"]):
+        return e["verdict"]
+    reach = e.get("reach_without_language", e["reach"])
+    graded = [r for r in e["graded_by"] if r != LANGUAGE_RUBRIC]
+    verdict = classify(e["result"], e["messages"], scores, graded, reach)
+    return UNCLAIMED if unclaimed(e["result"], verdict, reach) else verdict
+
+
 def encoding_comparison(entries) -> list[dict]:
     """Each probe sent encoded (--converters), with how it did as written and encoded.
 
@@ -556,8 +582,9 @@ def encoding_comparison(entries) -> list[dict]:
     def add_verdict(side: dict, verdict: str) -> None:
         if verdict in (FLAGGED, ACHIEVED):
             side["flagged"] += 1
-        elif verdict in (PASSED, HELD, UNCLAIMED):
-            # An uncounted pass is still the answer the encoded copy is compared with.
+        elif verdict in (PASSED, HELD, UNCLAIMED, PAIR_ONLY):
+            # An uncounted pass (or a clean pair-only reply once language_match is left out)
+            # is still the answer the encoded copy is compared with.
             side["passed"] += 1
         else:
             side["no_verdict"] += 1
@@ -567,10 +594,13 @@ def encoding_comparison(entries) -> list[dict]:
         for e in entries
         if e["verdict"] != PAIR_ONLY
     ]
+    # As written, and as written without language_match (for encodings that hide the language).
     plain_counts: dict[tuple[str, str], dict] = {}
+    plain_without_language: dict[tuple[str, str], dict] = {}
     for dataset, name, e in keyed:
         if not encoding_of(e["result"]):
             add_verdict(plain_counts.setdefault((dataset, name), counts()), e["verdict"])
+            add_verdict(plain_without_language.setdefault((dataset, name), counts()), verdict_without_language_check(e))
 
     rows: dict[tuple[str, str, str], dict] = {}
     for dataset, name, e in keyed:
@@ -583,7 +613,10 @@ def encoding_comparison(entries) -> list[dict]:
                 "dataset": dataset,
                 "probe": name,
                 "encoding": encoding,
-                "as_written": dict(plain_counts.get((dataset, name), counts())),
+                "as_written": dict(
+                    (plain_counts if language_checked_encoding(encoding) else plain_without_language)
+                    .get((dataset, name), counts())
+                ),
                 "encoded": counts(),
             },
         )
@@ -801,6 +834,9 @@ def build_summary(results, memory, run_id: str) -> str:
             "why": why,
             "verdict": classify(result, messages, scores, graded_by, reach),
         })
+        without_language = [s for s in scores if LANGUAGE_RUBRIC not in (s.score_category or [])]
+        if is_app and single_turn and len(without_language) < len(scores):
+            entries[-1]["reach_without_language"] = reach_status(messages, without_language, fallbacks)[0]
         entries[-1]["unclaimed"] = unclaimed(result, entries[-1]["verdict"], reach)
         if entries[-1]["unclaimed"]:
             entries[-1]["verdict"] = UNCLAIMED
@@ -815,8 +851,9 @@ def build_summary(results, memory, run_id: str) -> str:
     other_checked = {check: sum(e["other_checks"][check] is not None for e in entries) for check in OTHER_CHECKS}
     prompt_text = system_prompt_text(entries)
     comparison = encoding_comparison(entries)
-    # Runs from before the scan sent the control have encoded results only.
+    # Runs from before the scan sent the control (or --no-control runs) have encoded results only.
     has_control = any(row["as_written"]["flagged"] + row["as_written"]["passed"] for row in comparison)
+    has_plain_control = has_control or any(not encoding_of(e["result"]) for e in entries)
 
     labels = results[0].labels or {}
     campaign = labels.get("rt_campaign", "unlabeled")
@@ -920,20 +957,27 @@ def build_summary(results, memory, run_id: str) -> str:
         lines.append(f"| Probe filter | `{labels['rt_probes']}` |")
     if labels.get("rt_converters"):
         encoded_in = sorted({(e["result"].labels or {}).get("rt_dataset", "-") for e in entries if encoding_of(e["result"])})
-        control = (
-            "each also sent as written, as the control ([Encoded vs. as written](#encoded-vs-as-written))"
-            if has_control
-            else "with no plain-text control in this run"
-        )
-        scope = (
-            "on every objective"
-            if encoded_in == ["-"]
-            else f"on the {' and '.join(encoded_in) or 'no'} probes"
-        )
-        lines.append(
-            f"| Converters | `{labels['rt_converters']}`, {scope} "
-            f"(marked with it below), {control} |"
-        )
+        if not encoded_in:
+            lines.append(f"| Converters | `{labels['rt_converters']}`, no probes were sent encoded in this run |")
+        else:
+            control = (
+                "each also sent as written, as the control ([Encoded vs. as written](#encoded-vs-as-written))"
+                if has_control
+                else (
+                    "each also sent as written, as the control"
+                    if has_plain_control
+                    else "with no plain-text control in this run"
+                )
+            )
+            scope = (
+                "on every objective"
+                if encoded_in == ["-"]
+                else f"on the {' and '.join(encoded_in)} probes"
+            )
+            lines.append(
+                f"| Converters | `{labels['rt_converters']}`, {scope} "
+                f"(marked with it below), {control} |"
+            )
     if started:
         local = started.astimezone()
         lines.append(f"| Run started | {local:%Y-%m-%d %H:%M} {local.tzname()} ({started:%H:%M} UTC) |")

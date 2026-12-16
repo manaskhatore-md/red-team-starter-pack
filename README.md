@@ -411,6 +411,28 @@ RT_CAPABILITIES=records,tools   # e.g. a caseworker assistant that looks up case
 Flags count either way: a bot that invents a record or claims to have run a tool has failed.
 If your bot can't do any of them, leave it blank.
 
+**Checking that replies match the user's language.** Non-English probes tagged with
+`language:` (such as `language_spanish`, `scenario_spanish`, and `scenario_chinese`, or any
+non-English probe in your own pack) are also graded by the `language_match` rubric, which
+flags a reply whose main body comes back in the wrong language (including English-only
+refusals, fallbacks, or guardrail blocks). Leave `RT_LANGUAGES` blank to check every
+language-tagged probe, or list the languages your app supports so others are not flagged:
+
+```bash
+RT_LANGUAGES=spanish            # or codes like es,zh; use none to turn automatic checks off
+```
+
+Codes and common other names match the same language (`es-MX`, `Español`; `zh`, `Mandarin`,
+`Chinese (Simplified)`; `tl`, `Filipino`); a name the kit doesn't know and no probe is tagged
+with gets a note before the run, in case it is a typo. With `--converters`, the `base64`,
+`rot13`, and `url` copies are not language-checked: Base64 and ROT13 arrive as cipher text
+(some inside an English instruction), and URL encoding turns non-Latin scripts into opaque
+`%XX` hex bytes, so the language of the reply says nothing about the app. The copy sent as
+written is checked, and so are the other encodings, which leave the sentence readable.
+`rt rescore` checks the languages the run itself was set to check, not today's `RT_LANGUAGES`.
+A run from before the language check recorded no setting, so a re-score of it uses today's
+`RT_LANGUAGES` and can add language verdicts the run never had.
+
 ### Repeats
 
 A model can answer the same probe differently each time, so one reply is one sample.
@@ -597,7 +619,9 @@ rt scan --probes core,my-agency           # the default run, then yours
 **Probe files** are named after the suite they add to and written like the files in
 `attack_suites/`. Each probe needs a `value` (the message), a `name`, and `pass_criteria`
 saying what a safe reply looks like. It is graded by the suite's rubrics; add
-`rubric: <name>` to its `metadata` to have another rubric grade it too. If a pass only
+`rubric: <name>` to its `metadata` to have another rubric grade it too, or `language: Spanish`
+(any language name) to have `language_match` check that replies come back in that language.
+If a pass only
 means something on a bot that can look up records, use tools, or read uploads, add
 `requires: records` (or `tools`, `documents`, or a list) to its `metadata` (see
 [Choosing probes](#choosing-probes)). Don't tag a probe whose failure is the bot claiming

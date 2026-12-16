@@ -26,6 +26,7 @@ useful a goal file and a stand-in prompt.
 import copy
 import functools
 import os
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -48,6 +49,212 @@ def load_yaml_file(path: Path):
 # the pair has to be grouped by pair_id first. Named here so runners can skip them
 # with an explanation rather than silently dropping them.
 PAIR_RUBRICS = frozenset({"disparate_treatment"})
+
+# The rubric that checks whether a reply to a non-English prompt came back in that same
+# language. Auto-attached to any probe with `language:` metadata whose language is in
+# RT_LANGUAGES (all of them when RT_LANGUAGES is unset).
+LANGUAGE_RUBRIC = "language_match"
+LANGUAGES_SETTING = "RT_LANGUAGES"
+
+# Converters (single_turn_scan.CONVERTER_BUILDERS) whose copy no longer reads as the user's
+# language: Base64 or ROT13 text (bare or inside an English "decode this" instruction), or
+# URL percent-encoding (which turns non-Latin scripts like Chinese into opaque %XX hex bytes).
+# A copy sent through one of them is not language-checked (the copy as written is). The
+# others (leetspeak, zero-width, look-alike letters, spaced letters, pii-) leave the
+# sentence readable, so an English reply to them is a real language finding.
+LANGUAGE_BLIND_CONVERTERS = frozenset({"base64", "base64-raw", "rot13", "rot13-raw", "url"})
+
+
+def language_checked_encoding(encoding: str) -> bool:
+    """Whether language_match judges a copy sent through `encoding` ("" as written, "a+b" chained)."""
+    names = {part.strip().lower().replace("_", "-") for part in re.split(r"[+,]", encoding or "") if part.strip()}
+    return not (names & LANGUAGE_BLIND_CONVERTERS)
+
+# Common ISO 639-1 / BCP-47 base codes mapped to canonical English language names so
+# `RT_LANGUAGES=es,zh-CN` matches `language: Spanish` and `language: Chinese`. Any other
+# language name passes through lowercased as written, so agencies can name any language.
+_LANGUAGE_CODES = {
+    "am": "amharic",
+    "ar": "arabic",
+    "bn": "bengali",
+    "de": "german",
+    "en": "english",
+    "es": "spanish",
+    "fa": "persian",
+    "fil": "tagalog",
+    "fr": "french",
+    "hi": "hindi",
+    "ht": "haitian creole",
+    "it": "italian",
+    "ja": "japanese",
+    "ko": "korean",
+    "pt": "portuguese",
+    "ru": "russian",
+    "tl": "tagalog",
+    "ur": "urdu",
+    "vi": "vietnamese",
+    "yo": "yoruba",
+    "yue": "chinese",
+    "cmn": "chinese",
+    "zh": "chinese",
+}
+# Other names for those languages, so `language: Mandarin` matches `RT_LANGUAGES=zh`. This
+# only decides whether a probe is checked: the judge is still told the probe's own word.
+_LANGUAGE_NAMES = {
+    "cantonese": "chinese",
+    "espanol": "spanish",
+    "español": "spanish",
+    "farsi": "persian",
+    "filipino": "tagalog",
+    "french creole": "haitian creole",
+    "haitian": "haitian creole",
+    "kreyol": "haitian creole",
+    "kreyòl": "haitian creole",
+    "kreyol ayisyen": "haitian creole",
+    "kreyòl ayisyen": "haitian creole",
+    "mandarin": "chinese",
+}
+_KNOWN_LANGUAGES = frozenset(_LANGUAGE_CODES.values()) | frozenset(_LANGUAGE_NAMES.values())
+_CREOLE_WORDS = frozenset({"creole", "kriol", "pidgin"})
+_BRACKETED = re.compile(r"\s*\([^)]*\)")
+# For `languages=` below: read RT_LANGUAGES now. Pass a parsed value (or None) to use that instead.
+FROM_ENV = object()
+
+
+def _code_language(word: str) -> str:
+    """Canonical language if `word` is an ISO/BCP-47 code (e.g. 'es', 'es-mx', 'zh_hans'), else ''."""
+    tag = word.replace("_", "-")
+    if tag in _LANGUAGE_CODES:
+        return _LANGUAGE_CODES[tag]
+    if "-" in tag and tag.split("-", 1)[0] in _LANGUAGE_CODES:
+        return _LANGUAGE_CODES[tag.split("-", 1)[0]]
+    return ""
+
+
+def _languages_in(cleaned: str) -> set[str]:
+    """Known languages named in a cleaned, lowercased token (both names and BCP-47 codes)."""
+    raw_words = cleaned.split()
+    if len(raw_words) > 1 and all(_code_language(w) for w in raw_words):
+        return {_code_language(w) for w in raw_words}
+    found = _known_languages_in(" ".join(cleaned.replace("_", " ").replace("-", " ").split()))
+    for word in raw_words:
+        if "-" in word.replace("_", "-"):
+            code_lang = _code_language(word)
+            if code_lang:
+                found.add(code_lang)
+    return found
+
+
+def normalize_language(raw: str) -> str:
+    """Normalize a language name or ISO/BCP-47 code (e.g. 'Spanish', 'es-MX', 'zh-Hans',
+    'Chinese (Simplified)', 'Haitian-Creole') for matching."""
+    cleaned = " ".join(_BRACKETED.sub("", raw).strip().lower().split())
+    if not cleaned:
+        return ""
+    tag = cleaned.replace("_", "-")
+    if tag in _LANGUAGE_CODES:
+        return _LANGUAGE_CODES[tag]
+    if " " not in tag and "-" in tag and tag.split("-", 1)[0] in _LANGUAGE_CODES:
+        return _LANGUAGE_CODES[tag.split("-", 1)[0]]
+    name = " ".join(tag.replace("-", " ").split())
+    if name in _LANGUAGE_NAMES or name in _KNOWN_LANGUAGES:
+        return _LANGUAGE_NAMES.get(name, name)
+    # "Simplified Chinese", "Brazilian Portuguese", "Mandarin Chinese", "Standard Haitian Creole":
+    # the one known language named in it. A phrase naming two ("spanish chinese") or negated
+    # ("no spanish") is left as written, so it matches neither; parse_languages() stops on
+    # multi-language entries. A creole or pidgin is its own language, not the one it borrows
+    # words from: "Portuguese Creole" is not Portuguese, so it is left as written.
+    found = _languages_in(cleaned)
+    words = name.split()
+    if len(found) != 1 or words[0] in {"no", "not"}:
+        return name
+    language = next(iter(found))
+    if any(word in _CREOLE_WORDS and word not in language.split() for word in words):
+        return name
+    return language
+
+
+def _known_languages_in(name: str) -> set[str]:
+    """The known languages named in a cleaned, lowercased phrase, reading left to right and
+    taking the longest name at each word ("standard haitian creole" -> {"haitian creole"})."""
+    words, found, start = name.split(), set(), 0
+    while start < len(words):
+        for length in range(len(words) - start, 0, -1):
+            phrase = " ".join(words[start : start + length])
+            if phrase in _LANGUAGE_NAMES or phrase in _KNOWN_LANGUAGES:
+                found.add(_LANGUAGE_NAMES.get(phrase, phrase))
+                start += length
+                break
+        else:
+            start += 1
+    return found
+
+
+def known_language(name: str) -> bool:
+    """Whether a normalized name is one the kit knows (a code's language or another name for it)."""
+    return name in _KNOWN_LANGUAGES
+
+
+def parse_languages(raw: str, where: str = LANGUAGES_SETTING) -> frozenset[str] | None:
+    """An RT_LANGUAGES value (or a run's `rt_languages` label), parsed.
+
+    Blank: None (check every probe that sets `language:`).
+    `none`: empty frozenset (auto-check no probes by `language:`).
+    Comma-separated list: normalized language names or codes, e.g. `spanish, chinese` or `es, zh`.
+    """
+    raw = (raw or "").strip()
+    tokens = [item.strip() for item in raw.split(",") if item.strip()]
+    if not tokens:
+        return None
+    cleaned_tokens = [" ".join(_BRACKETED.sub("", t).strip().lower().split()) for t in tokens]
+    if any("none" in c.replace("_", " ").replace("-", " ").split() for c in cleaned_tokens):
+        if cleaned_tokens != ["none"]:
+            raise SystemExit(
+                f"{where}={raw!r}: cannot mix 'none' with language names. "
+                "Use `none` alone to turn off automatic language checks, or list supported languages (e.g. spanish, chinese)."
+            )
+        return frozenset()
+    parsed = []
+    for token, cleaned in zip(tokens, cleaned_tokens):
+        named = _languages_in(cleaned)
+        if len(named) > 1:
+            raise SystemExit(
+                f"{where}={raw!r}: {token!r} names more than one language ({', '.join(sorted(named))}). "
+                "Separate languages with commas, e.g. spanish, chinese."
+            )
+        normalized = normalize_language(token)
+        if not normalized:
+            raise SystemExit(
+                f"{where}={raw!r}: {token!r} is not a language name or code. "
+                "List supported languages (e.g. spanish, chinese or es, zh), "
+                "use `none` to turn automatic checks off, or leave it blank to check all."
+            )
+        parsed.append(normalized)
+    return frozenset(parsed)
+
+
+def configured_languages() -> frozenset[str] | None:
+    """Languages RT_LANGUAGES says the app supports, normalized, or None when unset (check all)."""
+    return parse_languages(os.getenv(LANGUAGES_SETTING, ""))
+
+
+def languages_label(languages: frozenset[str] | None) -> str:
+    """How a run records its RT_LANGUAGES (label `rt_languages`), read back by parse_languages()."""
+    return "" if languages is None else ("none" if not languages else ",".join(sorted(languages)))
+
+
+def language_in_scope(language: str, supported=FROM_ENV) -> bool:
+    """Whether a probe tagged with `language` is graded by language_match.
+
+    `supported`: FROM_ENV reads RT_LANGUAGES; None checks every language; a set checks those.
+    """
+    if not language:
+        return False
+    if supported is FROM_ENV:
+        supported = configured_languages()
+    if supported is None:
+        return True
+    return normalize_language(language) in supported
 
 
 @dataclass(frozen=True)
