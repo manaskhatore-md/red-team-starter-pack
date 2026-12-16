@@ -432,7 +432,7 @@ def full_conversation_ids(result) -> list[str]:
 
     RedTeamingAttack starts a brand-new conversation_id each turn for a target with no
     native multi-turn support (an app with no conversation memory of its own) - see
-    _rotate_conversation_for_single_turn_target in PyRIT's source. It keeps a reference
+    _rotate_conversation_for_single_turn_target_async in PyRIT's source. It keeps a reference
     to each one it prunes, under ConversationType.PRUNED, so nothing is actually lost;
     our own reporting just has to go looking for it. A no-op (returns just [result.
     conversation_id]) for attacks that never prune anything - Crescendo, and

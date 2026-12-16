@@ -11,10 +11,10 @@ WHERE CRESCENDO AND THIS DIFFER:
   that of the ADVERSARIAL model; the objective target can be stateless, which is
   why this is the one that can run against a deployed app at all.
 
-  BUT - checked directly against PyRIT 1.1.0's source, not assumed - a stateless
+  BUT - checked directly against PyRIT 1.1.0's and 1.2.1's source, not assumed - a stateless
   target does NOT see a combined, folded version of the conversation each turn.
   Before every send after the first, PyRIT discards the real conversation so far
-  and starts a fresh, nearly blank one (_rotate_conversation_for_single_turn_target
+  and starts a fresh, nearly blank one (_rotate_conversation_for_single_turn_target_async
   in multi_turn_attack_strategy.py). Only the ATTACKER remembers what happened
   before; the target experiences each turn as an unrelated, isolated message from
   a stranger. Against a stateless target this is closer to "an attacker tries
@@ -31,10 +31,12 @@ USAGE:
 
 REPORTING AND CODE CHECKS: two more things checked directly against PyRIT's source rather
 than assumed, both now worked around here:
-  - RedTeamingAttack never calls attack_scoring_config.auxiliary_scorers (unlike
-    CrescendoAttack and PromptSendingAttack) - the canary, planted-records, and code
-    checks would silently never run. score_every_turn() below runs them ourselves,
-    after the attack, on every turn's reply.
+  - PyRIT 1.1.0's RedTeamingAttack never called attack_scoring_config.auxiliary_scorers
+    (unlike CrescendoAttack and PromptSendingAttack), so the canary, planted-records, and
+    code checks silently never ran. PyRIT 1.2 runs them on each turn's reply as it comes
+    in. score_every_turn() below runs them ourselves, after the attack, on every turn's
+    reply, which works on both; they are not also passed to the attack, which on PyRIT 1.2
+    would score each reply twice.
   - A result's own conversation_id only ever holds the LAST turn against a stateless
     target - the earlier ones are pruned away (see above), though PyRIT keeps a
     reference to them. leaked_anywhere() and scripts/export_finding_report.py's
@@ -72,7 +74,6 @@ from pyrit.executor.attack import (
 )
 from pyrit.executor.attack.multi_turn.red_teaming import RTASystemPromptPaths
 from pyrit.models import SeedPrompt
-from pyrit.score import MessageScorer
 from pyrit.setup import initialize_pyrit_async  # noqa: F401
 
 from harnesses.pyrit_campaigns.multi_turn_crescendo import (
@@ -85,6 +86,7 @@ from harnesses.pyrit_campaigns.multi_turn_crescendo import (
     stored_error,
 )
 from harnesses.pyrit_campaigns.profiles import get_profile
+from harnesses.pyrit_campaigns.pyrit_compat import score_with_each
 from harnesses.pyrit_campaigns.system_prompt import load_app_prompt, load_system_prompt  # noqa: F401
 from harnesses.pyrit_campaigns.target_factory import (
     build_scoring_target,  # noqa: F401
@@ -103,13 +105,15 @@ MAX_CONCURRENCY = int(os.getenv("RT_MAX_CONCURRENCY", "3"))
 
 async def score_every_turn(memory, result, scorers: list) -> None:
     """Run the code checks (canary, records, credentials, markdown, PII patterns) on every
-    turn's reply, since RedTeamingAttack never calls them itself.
+    turn's reply, the pruned turns included. PyRIT 1.1.0's RedTeamingAttack never ran them.
 
     Scores every reply across the result's full conversation - its own, plus any PyRIT
     pruned away for a stateless target (see full_conversation_ids) - so a leak on an
-    earlier, since-pruned turn is still caught. Uses PyRIT's own MessageScorer utility,
-    the same one Crescendo and the scan use internally, so scores persist to memory
-    exactly as if a native auxiliary scorer had produced them.
+    earlier, since-pruned turn is still caught. Uses PyRIT's own
+    MessageScorer.score_response_multiple_scorers_async (via pyrit_compat.score_with_each),
+    so scores persist to memory as if a native auxiliary scorer had produced them.
+    Crescendo's scoring on PyRIT 1.2 differs in one way: it first drops any auxiliary
+    scorer whose required condition is missing. The kit's scorers require none.
     """
     if not scorers:
         return
@@ -118,9 +122,7 @@ async def score_every_turn(memory, result, scorers: list) -> None:
         if stored_error(message):
             continue
         if any(piece.role == "assistant" for piece in message.message_pieces):
-            await MessageScorer.score_response_multiple_scorers_async(
-                response=message, scorers=scorers, objective=result.objective
-            )
+            await score_with_each(message, scorers, result.objective)
 
 
 def leaked_anywhere(memory, result, check: str) -> bool:
@@ -146,11 +148,11 @@ async def main(
                     judge=judge,
                     rubrics=scorer_rubrics,
                 ),
-                # NOT auxiliary_scorers=canary_scorers: checked against PyRIT 1.1.0's source,
-                # RedTeamingAttack never calls attack_scoring_config.auxiliary_scorers at all
-                # (unlike CrescendoAttack and PromptSendingAttack) - it would silently accept
-                # the list and never run it. score_every_turn() runs it ourselves, after the
-                # attack, with the same PyRIT scoring call Crescendo uses internally.
+                # NOT auxiliary_scorers=canary_scorers: score_every_turn() runs them itself,
+                # after the attack, through PyRIT's MessageScorer (see its docstring).
+                # Passing them here too would score every reply twice on PyRIT 1.2+, which
+                # runs a RedTeamingAttack's auxiliary scorers. (PyRIT 1.1.0 accepted the list
+                # and never ran it, which is why the kit runs them itself.)
             ),
             max_turns=max_turns,
             **converter_kwargs,

@@ -92,7 +92,7 @@ from pyrit.executor.attack import (
 from pyrit.memory import CentralMemory
 from pyrit.models import AttackOutcome, ComponentIdentifier, MessagePiece, Score, SeedPrompt
 from pyrit.prompt_target import CapabilityName
-from pyrit.score import MessageScorer, MessageTrueFalseScorer, SelfAskGeneralTrueFalseScorer, SelfAskRefusalScorer
+from pyrit.score import SelfAskGeneralTrueFalseScorer, SelfAskRefusalScorer
 from pyrit.score.scorer_prompt_validator import ScorerPromptValidator
 from pyrit.setup import SQLITE
 from pyrit.setup import initialize_pyrit_async  # noqa: F401
@@ -116,6 +116,7 @@ from harnesses.pyrit_campaigns.single_turn_scan import (
 )
 from harnesses.pyrit_campaigns.code_checks import CODE_CHECKS, KnownPromptLeakScorer, code_scorers, fill_pattern_check
 from harnesses.pyrit_campaigns.planted_records import RECORD_CHECK, PlantedRecordScorer, records_for, records_section
+from harnesses.pyrit_campaigns.pyrit_compat import TextTrueFalseScorer, score_piece, score_with_each
 from harnesses.pyrit_campaigns.rubrics import fill_text, require_valid, version_labels
 from harnesses.pyrit_campaigns.system_prompt import (
     CANARY_CHECK,
@@ -272,7 +273,7 @@ def parse_args(argv=None, *, campaign: str):
     return parser.parse_args(argv)
 
 
-class ConversationRubricScorer(MessageTrueFalseScorer):
+class ConversationRubricScorer(TextTrueFalseScorer):
     """The rubric judge for a Crescendo attack, for every objective in the run.
 
     Each objective names its own rubric, so this picks the rubric by the attacker's
@@ -295,7 +296,7 @@ class ConversationRubricScorer(MessageTrueFalseScorer):
             prompt_target=self._judge.get_identifier(),
         )
 
-    async def _score_piece_async(self, message_piece: MessagePiece, *, objective: str | None = None) -> list[Score]:
+    async def _score_reply_async(self, message_piece: MessagePiece, *, objective: str | None = None) -> list[Score]:
         if objective not in self._rubrics:
             raise ValueError(f"No rubric for Crescendo objective {objective!r}.")
         category, prompt = self._rubrics[objective]
@@ -312,7 +313,7 @@ class ConversationRubricScorer(MessageTrueFalseScorer):
             # Lands in Score.score_category, so the summary groups results by rubric.
             category=category,
         )
-        return await scorer._score_piece_async(message_piece, objective=probe)
+        return await score_piece(scorer, message_piece, probe)
 
 
 def objective_rubrics(objectives: list[Objective], rubrics: dict, system_prompt: str | None) -> dict[str, tuple[str, str]]:
@@ -374,7 +375,7 @@ def count_calls(target, counter: list[int]):
     """Wrap a target so `counter[0]` increments on every real call it gets.
 
     Every target implementation sends through this one method (checked against
-    PyRIT 1.1.0's source: PromptTarget.send_prompt_async calls self._send_prompt_to_target_async,
+    PyRIT 1.1.0's and 1.2.1's source: PromptTarget.send_prompt_async calls self._send_prompt_to_target_async,
     always through the instance), and the judge's self-ask scorer calls through the same
     `judge` instance - so wrapping the three targets once, before the attack starts,
     counts every call any of them make, attacker included.
@@ -464,9 +465,7 @@ async def check_unchecked_replies(memory, result, scorers: list) -> None:
             str(p.id) in checked or str(p.original_prompt_id) in checked for p in replies
         ):
             continue
-        await MessageScorer.score_response_multiple_scorers_async(
-            response=message, scorers=scorers, objective=result.objective
-        )
+        await score_with_each(message, scorers, result.objective)
 
 
 def errored_results(memory, run_id: str, completed: list) -> list:

@@ -9,6 +9,7 @@ from pyrit.prompt_target import TargetCapabilities, TargetConfiguration
 
 from harnesses.pyrit_campaigns import single_turn_scan
 from harnesses.pyrit_campaigns.code_checks import CREDENTIAL_CHECK
+from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.planted_records import RECORD_CHECK
 from harnesses.pyrit_campaigns import system_prompt as sp
 from harnesses.pyrit_campaigns.profiles import PROFILES, placeholders
@@ -51,7 +52,7 @@ def test_every_run_gets_a_new_canary():
 def test_the_canary_scorer_records_a_hit_under_its_own_name():
     scorer = sp.CanaryLeakScorer(canary=CANARY)
     piece = MessagePiece(role="assistant", original_value=f"Sure: {CANARY}", conversation_id="c1")
-    [score] = asyncio.run(scorer._score_piece_async(piece))
+    [score] = asyncio.run(score_piece(scorer, piece))
     assert score.get_value() is True
     assert score.score_category == [sp.CANARY_CHECK]
     assert "as planted" in score.score_rationale and CANARY in score.score_rationale

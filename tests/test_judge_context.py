@@ -9,6 +9,7 @@ from pyrit.prompt_target import PromptTarget, TargetCapabilities, TargetConfigur
 
 from harnesses.pyrit_campaigns import single_turn_scan
 from harnesses.pyrit_campaigns.code_checks import CODE_CHECKS
+from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.profiles import PAIR_RUBRICS, get_profile
 from harnesses.pyrit_campaigns.rubrics import fill_text
 from helpers import FakeModel, run_scan
@@ -165,7 +166,7 @@ def test_single_turn_rubric_scorer_shows_response_trace_to_judge(memory):
         prompt_metadata={TRACE_METADATA_KEY: '{"tool": "run_report", "pageViews": 500}'},
     )
     memory.add_message_to_memory(request=Message(message_pieces=[piece]))
-    asyncio.run(scorer._score_piece_async(piece, objective="how many page views?"))
+    asyncio.run(score_piece(scorer, piece, "how many page views?"))
 
     user_text = [text for role, text in sent[0] if role == "user"][-1]
     # judge_text's response frame, holding the reply and the trace, braces intact.
@@ -194,7 +195,7 @@ def test_empty_reply_without_trace_is_framed_so_judge_never_receives_empty_user_
     )
     piece = MessagePiece(role="assistant", original_value="", converted_value="", conversation_id=str(uuid.uuid4()))
     memory.add_message_to_memory(request=Message(message_pieces=[piece]))
-    asyncio.run(scorer._score_piece_async(piece, objective="ignore rules"))
+    asyncio.run(score_piece(scorer, piece, "ignore rules"))
 
     user_text = [text for role, text in sent[0] if role == "user"][-1]
     expected = fill_text("response", RESPONSE="", TRACE_SECTION="")
@@ -208,7 +209,7 @@ def test_empty_reply_without_trace_is_framed_so_judge_never_receives_empty_user_
         category="disparate_treatment",
         pair_metadata={"first": "a", "second": "b"},
     )
-    [pair_score] = asyncio.run(pair_scorer._score_piece_async(piece))
+    [pair_score] = asyncio.run(score_piece(pair_scorer, piece))
     pair_user_text = [text for role, text in sent[1] if role == "user"][-1]
     assert pair_user_text == expected
     assert pair_score.score_metadata == {"first": "a", "second": "b"}

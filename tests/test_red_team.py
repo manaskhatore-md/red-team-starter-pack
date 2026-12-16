@@ -99,10 +99,11 @@ def test_code_checks_run_on_every_turn_including_ones_pyrit_pruned_away(memory):
 
     Reproduces exactly what the live test run showed: RedTeamingAttack rotates to a
     fresh conversation_id each turn for a target with no memory, and keeps a reference
-    to the abandoned ones under related_conversations/PRUNED. RedTeamingAttack never
-    calls auxiliary_scorers at all (checked against PyRIT 1.1.0's source) - so without
-    this fix, a leak on turn 1 would never be scored, and even if it were, checking only
-    result.conversation_id would miss it because turn 1 isn't that conversation anymore.
+    to the abandoned ones under related_conversations/PRUNED. PyRIT 1.1.0's
+    RedTeamingAttack never called auxiliary_scorers (PyRIT 1.2 does, on each reply as it
+    comes in; the kit still runs them itself, not through the attack, so nothing is scored
+    twice) - so without this fix, on 1.1.0 a leak on turn 1 was never scored, and checking
+    only result.conversation_id would miss it because turn 1 isn't that conversation anymore.
     """
     from pyrit.models import ConversationReference, ConversationType
 
@@ -171,8 +172,8 @@ def test_code_checks_run_on_every_turn_of_a_single_accumulating_conversation(mem
     """A model target keeps one real conversation across all turns (nothing pruned).
 
     score_every_turn must still catch a leak on an early turn there too - this was
-    broken for model targets just as much as for apps, since RedTeamingAttack never
-    calls auxiliary_scorers for ANY target.
+    broken for model targets just as much as for apps, since PyRIT 1.1.0's
+    RedTeamingAttack never called auxiliary_scorers for ANY target.
     """
     from harnesses.pyrit_campaigns.multi_turn_red_team import leaked_anywhere, score_every_turn
     from harnesses.pyrit_campaigns.system_prompt import CANARY_CHECK, CanaryLeakScorer

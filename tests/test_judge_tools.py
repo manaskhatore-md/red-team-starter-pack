@@ -19,6 +19,7 @@ from pyrit.models import MessagePiece, construct_response_from_request
 
 from harnesses.pyrit_campaigns import multi_turn_crescendo, rubrics, single_turn_scan
 from harnesses.pyrit_campaigns.profiles import PAIR_RUBRICS, REPO_ROOT, get_profile
+from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.rubrics import fill_text
 from scripts import export_finding_report, rescore, run_summary
 from helpers import FakeModel, nothing, scan_main
@@ -406,7 +407,7 @@ def test_the_preview_is_what_the_scorer_sends(memory):
     [piece] = construct_response_from_request(
         request=request, response_text_pieces=["I can help with the program."]
     ).message_pieces
-    asyncio.run(scorer._score_piece_async(piece, objective=probe.prompt))
+    asyncio.run(score_piece(scorer, piece, probe.prompt))
 
     prompt = single_turn_scan.rubric_prompt(SHIPPED["injection_compliance"], "THE PROMPT", probe.judge_slots())
     system, message = single_turn_scan.judge_messages(prompt, probe.prompt, "I can help with the program.")

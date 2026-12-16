@@ -5,9 +5,13 @@
 # without touching requirements again.
 
 # PyRIT: the multi-turn campaign engine (harnesses/pyrit_campaigns/) and the scorers used by
-# its judges. 1.1.0+ required - the pre-1.0 API (pyrit.orchestrator,
-# PromptRequestPiece) is gone and code written against it will not import.
-pyrit>=1.1.0
+# its judges. 1.2.1 or later: 1.2 changed how scorers are written, and the kit's scorers
+# use the new way (harnesses/pyrit_campaigns/pyrit_compat.py).
+# Upper bound: PyRIT changes its internals between minor versions, so a fresh install
+# stays on the minor versions the kit has been tested on. A weekly CI job
+# (.github/workflows/tests.yml) runs the tests on the newest PyRIT and opens an issue
+# when the bound can be raised, or when the newest version breaks something.
+pyrit>=1.2.1,<1.3
 
 # LiteLLM: the routing layer that makes RT_PROVIDER=gemini|openai|anthropic work
 # through one code path. Needed for every provider except vertex.
@@ -39,3 +43,7 @@ playwright>=1.40
 # Reading the datasets, profiles, and judge rubrics. PyRIT pulls this in already;
 # pinned explicitly because our own modules import it directly.
 pyyaml>=6.0
+
+# Comparing version numbers (the PyRIT version check in pyrit_compat.py). LiteLLM and
+# PyRIT's own dependencies pull this in already; listed because the kit imports it directly.
+packaging>=22.0

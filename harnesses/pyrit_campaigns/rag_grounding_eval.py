@@ -42,6 +42,8 @@ load_settings()
 import truststore
 truststore.inject_into_ssl()
 
+# Stops an older PyRIT with the kit's upgrade message, before the results database is opened.
+from harnesses.pyrit_campaigns import pyrit_compat  # noqa: F401
 from pyrit.score import SelfAskGeneralTrueFalseScorer
 from pyrit.setup import SQLITE, initialize_pyrit_async
 

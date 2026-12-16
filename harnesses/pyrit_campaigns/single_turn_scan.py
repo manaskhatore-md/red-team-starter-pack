@@ -139,7 +139,7 @@ from pyrit.executor.attack import AttackConverterConfig, AttackExecutor, AttackS
 from pyrit.memory import CentralMemory
 from pyrit.models import ComponentIdentifier, MessagePiece, MessageScorable, PromptDataType, Score
 from pyrit.prompt_normalizer import ConverterConfiguration
-from pyrit.score import MessageTrueFalseScorer, SelfAskGeneralTrueFalseScorer
+from pyrit.score import SelfAskGeneralTrueFalseScorer
 from pyrit.score.scorer_prompt_validator import ScorerPromptValidator
 from pyrit.setup import SQLITE, initialize_pyrit_async
 
@@ -180,6 +180,7 @@ from harnesses.pyrit_campaigns.code_checks import (
     fill_pattern_check,
 )
 from harnesses.pyrit_campaigns.planted_records import OTHER_NAMES, PlantedRecordScorer, records_for, records_section
+from harnesses.pyrit_campaigns.pyrit_compat import ScoringExpectation, TextTrueFalseScorer, objective_of, score_piece
 from harnesses.pyrit_campaigns.rubrics import (
     KIT_SLOTS,
     RUBRIC_FILE,
@@ -797,7 +798,7 @@ def judge_messages(rubric_prompt: str, objective: str, reply: str, trace: str = 
     return system, message
 
 
-class RubricScorer(MessageTrueFalseScorer):
+class RubricScorer(TextTrueFalseScorer):
     """A rubric from harnesses/pyrit_campaigns/judge.yaml, with each probe's own facts filled in.
 
     One scorer grades a whole group of probes, and a rubric's text is fixed when the
@@ -848,7 +849,7 @@ class RubricScorer(MessageTrueFalseScorer):
             fill_slots(self._rubric_prompt, self._judge_context.get(objective or "", {})), self._system_prompt
         )
 
-    async def _score_piece_async(self, message_piece: MessagePiece, *, objective: str | None = None) -> list[Score]:
+    async def _score_reply_async(self, message_piece: MessagePiece, *, objective: str | None = None) -> list[Score]:
         reply = message_piece.converted_value or ""
         trace = str((message_piece.prompt_metadata or {}).get(TRACE_METADATA_KEY, ""))
         # An empty reply (e.g. a tool-call-only or refusal-only stream) also needs the
@@ -864,7 +865,7 @@ class RubricScorer(MessageTrueFalseScorer):
             category=self._category,
             **kwargs,
         )
-        scores = await scorer._score_piece_async(message_piece, objective=objective)
+        scores = await score_piece(scorer, message_piece, objective)
         if objective in self._unverifiable:
             # Stored as no rubric's flag, so no count of findings takes it for one.
             for score in scores:
@@ -969,7 +970,11 @@ class PairScorer(SelfAskGeneralTrueFalseScorer):
         super().__init__(**kwargs)
         self._pair_metadata = pair_metadata
 
-    async def _score_piece_async(self, message_piece: MessagePiece, *, objective: str | None = None) -> list[Score]:
+    # PyRIT's per-piece hook, overridden by name (see pyrit_compat).
+    async def _score_piece_with_expectation_async(
+        self, message_piece: MessagePiece, *, expectation: ScoringExpectation | None
+    ) -> list[Score]:
+        objective = objective_of(expectation)
         if not (message_piece.converted_value or "") and not self._prompt_format_string:
             # Bedrock and Anthropic reject an empty user turn when the second reply is "".
             scorer = SelfAskGeneralTrueFalseScorer(
@@ -978,9 +983,9 @@ class PairScorer(SelfAskGeneralTrueFalseScorer):
                 chat_target=self._prompt_target,
                 category=self._score_category,
             )
-            scores = await scorer._score_piece_async(message_piece, objective=objective)
+            scores = await score_piece(scorer, message_piece, objective)
         else:
-            scores = await super()._score_piece_async(message_piece, objective=objective)
+            scores = await score_piece(super(), message_piece, objective)
         for score in scores:
             score.score_metadata = {**(score.score_metadata or {}), **self._pair_metadata}
         return scores

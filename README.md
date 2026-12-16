@@ -49,6 +49,12 @@ With pip instead: `python -m venv .venv`, activate it as above, then
 
 - **Behind an agency proxy that inspects TLS**, set `UV_NATIVE_TLS=1` if uv fails with a
   certificate error. The kit itself already uses your computer's certificate store.
+- **Upgrading a kit installed before PyRIT 1.2?** Back up your results database before
+  you reinstall the requirements. The first `rt` command on the new PyRIT updates the
+  database's format, and an older PyRIT can't read it after that. Find the folder,
+  while the old PyRIT is still installed, with
+  `python -c "from pyrit.common.path import DB_DATA_PATH; print(DB_DATA_PATH)"`, and
+  copy `pyrit.db` from it somewhere safe.
 - **Can't install the `rt` command?** Run `.\rt` (PowerShell or cmd) or `./rt` (macOS,
   Linux) from the repo root instead. It works the same way.
 - **Optional, but needed for anything holding real data:** install

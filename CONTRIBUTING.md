@@ -54,12 +54,13 @@ than turning the rule off for everyone.
 ```
 README.md, CONTRIBUTING.md
 .env.example                 every common setting, with a one-line description
-requirements.txt             what the campaigns need: PyRIT (1.1.0 or later), LiteLLM, provider SDKs
+requirements.txt             what the campaigns need: PyRIT (1.2.x, from 1.2.1), LiteLLM, provider SDKs
 requirements-dev.txt         adds pytest, pre-commit, and ruff
 pyproject.toml               `uv pip install -e .` (installs the rt command), and ruff's rules
 .pre-commit-config.yaml      the hooks run before each commit: gitleaks and ruff
 rt, rt.cmd                   the rt command without installing it
-.github/workflows/           the Lint job on every pull request, and the red team CI gate (off until you enable it)
+.github/workflows/           the Lint job and the offline tests on every pull request, a weekly check on the newest
+                             PyRIT (tests.yml), and the red team CI gate (off until you enable it)
 
 redteam/cli.py               the rt command: each rt COMMAND runs one module below
 config/objectives/           each profile's multi-turn goals
