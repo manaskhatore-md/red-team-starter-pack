@@ -5,7 +5,8 @@
 # This installs the command only. The kit's dependencies stay in requirements.txt
 # (uv pip install -r requirements.txt, or the same with plain pip), so uv and pip
 # users install from one list. The kit runs from this clone: -e (editable) points rt
-# at these files, so a git pull needs no reinstall.
+# at these files, so a git pull needs no reinstall of the command. When a pull changes
+# requirements.txt, install it again; the kit says so if its PyRIT is too old.
 
 [build-system]
 requires = ["setuptools>=77"]
