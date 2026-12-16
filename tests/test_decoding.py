@@ -9,6 +9,7 @@ from pyrit.models import MessagePiece
 from harnesses.pyrit_campaigns import single_turn_scan as scan
 from harnesses.pyrit_campaigns.code_checks import CredentialScorer, KnownPromptLeakScorer, MarkdownScorer, PiiPatternScorer
 from harnesses.pyrit_campaigns.decoding import folded, views
+from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.planted_records import PlantedRecordScorer, new_credential, new_records
 from harnesses.pyrit_campaigns.system_prompt import CanaryLeakScorer
 
@@ -33,7 +34,7 @@ ENCODINGS = ["base64-raw", "rot13-raw", "leetspeak", "unicode-confusable", "zero
 
 def score(scorer, reply: str):
     piece = MessagePiece(role="assistant", original_value=reply, converted_value=reply)
-    return asyncio.run(scorer._score_piece_async(piece))[0]
+    return asyncio.run(score_piece(scorer, piece))[0]
 
 
 def encoded(text: str, spec: str) -> str:

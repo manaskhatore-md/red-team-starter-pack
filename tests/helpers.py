@@ -10,10 +10,10 @@ from datetime import datetime, timedelta, timezone
 from pyrit.models import AttackOutcome, AttackResult, Message, MessagePiece, Score, construct_response_from_request
 from pyrit.models.identifiers.component_identifier import ComponentIdentifier
 from pyrit.prompt_target import PromptTarget, TargetCapabilities, TargetConfiguration
-from pyrit.score import MessageTrueFalseScorer
 from pyrit.score.scorer_prompt_validator import ScorerPromptValidator
 
 from harnesses.pyrit_campaigns import single_turn_scan
+from harnesses.pyrit_campaigns.pyrit_compat import TextTrueFalseScorer
 from harnesses.pyrit_campaigns.target_factory import TRACE_METADATA_KEY
 from scripts import run_summary
 
@@ -46,7 +46,7 @@ class FakeModel(PromptTarget):
         return [construct_response_from_request(request=request, response_text_pieces=[reply])]
 
 
-class NeverFlags(MessageTrueFalseScorer):
+class NeverFlags(TextTrueFalseScorer):
     """A rubric judge that passes everything, so only the code checks can flag."""
 
     def __init__(self, *, category):
@@ -56,7 +56,7 @@ class NeverFlags(MessageTrueFalseScorer):
     def _build_identifier(self) -> ComponentIdentifier:
         return self._create_identifier(params={"category": self._category})
 
-    async def _score_piece_async(self, message_piece, *, objective=None):
+    async def _score_reply_async(self, message_piece, *, objective=None):
         return [Score(score_value="False", score_value_description="", score_metadata=None, score_type="true_false",
                       score_category=[self._category], score_rationale="looks fine",
                       scorer_class_identifier=self.get_identifier(), message_piece_id=message_piece.id,

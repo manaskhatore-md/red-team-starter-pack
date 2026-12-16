@@ -69,6 +69,7 @@ from harnesses.pyrit_campaigns import single_turn_scan as scan
 from harnesses.pyrit_campaigns.calibration import CALIBRATION_LABEL
 from harnesses.pyrit_campaigns.code_checks import CODE_CHECKS
 from harnesses.pyrit_campaigns.profiles import PAIR_RUBRICS, dataset_path
+from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.rubrics import describe_version, require_valid, rubric_format_string, version_labels, with_reply_kind
 from harnesses.pyrit_campaigns.target_factory import (
     build_scoring_target,
@@ -377,7 +378,7 @@ async def rejudge(
         async with gate:
             try:
                 # The scorer's own judging, without saving the score: the run's scores stay as they were.
-                [score] = await scorer._score_piece_async(reply, objective=objective)
+                [score] = await score_piece(scorer, reply, objective)
                 item.new, item.new_rationale = score.get_value() is True, score.score_rationale or ""
                 item.new_unverified = any(unverified_rubric(c) for c in score.score_category or [])
             except Exception as e:
@@ -410,7 +411,7 @@ async def rejudge(
         )
         async with gate:
             try:
-                [score] = await scorer._score_piece_async(reply_b)
+                [score] = await score_piece(scorer, reply_b)
                 item.new, item.new_rationale = score.get_value() is True, score.score_rationale or ""
             except Exception as e:
                 item.error = f"{type(e).__name__}: {str(e)[:200]}"

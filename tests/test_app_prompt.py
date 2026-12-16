@@ -8,6 +8,7 @@ from pyrit.models import MessagePiece
 
 from harnesses.pyrit_campaigns import code_checks as cc
 from harnesses.pyrit_campaigns import system_prompt as sp
+from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.target_factory import build_target
 from scripts import export_finding_report, run_summary
 from helpers import add_probe, run_scan, summary
@@ -21,7 +22,7 @@ APP_PROMPT = (
 
 def overlap_verdict(reply):
     piece = MessagePiece(role="assistant", original_value=reply)
-    return asyncio.run(cc.KnownPromptLeakScorer(prompt=APP_PROMPT)._score_piece_async(piece))[0]
+    return asyncio.run(score_piece(cc.KnownPromptLeakScorer(prompt=APP_PROMPT), piece))[0]
 
 
 # --- the overlap check ----------------------------------------------------------
