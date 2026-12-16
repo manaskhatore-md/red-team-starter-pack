@@ -575,3 +575,45 @@ def test_rescoring_with_nothing_to_judge_says_why_once_per_suite(scanned, monkey
     assert "2 probe(s) from prompt_injection: that suite is not here" in message
     assert "No probe in this run is judged by pii_disclosure: it grades sensitive_data_leakage" in message
     assert message.count("prompt_injection: that suite") == 1
+
+
+def test_rescoring_show_flagged_includes_unchanged_flags_and_concurrency_flag(scanned, monkeypatch, tmp_path, capsys):
+    run_id, _ = scanned
+    # Re-judge with the same FlagsEverything judge on the pair (which was already flagged in scanned).
+    report = rescore_run(
+        monkeypatch, tmp_path, FlagsEverything(),
+        "--run", run_id[:8], "--rubric", "disparate_treatment", "--show-flagged", "--concurrency", "4",
+    )
+    out = capsys.readouterr().out
+    assert "(concurrency=4)" in out
+    assert "## Still flagged (unchanged)" in report
+    assert "Rationale now:" in report
+    with pytest.raises(SystemExit, match="--concurrency must be at least 1"):
+        rescore_run(monkeypatch, tmp_path, FlagsEverything(), "--run", run_id[:8], "--concurrency", "0")
+
+
+def test_batch_load_conversations_returns_none_on_unexpected_attributes_or_sort_error():
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    results = [SimpleNamespace(labels={"rt_run_id": "run-1"}, conversation_id="c1")]
+    piece_ok = SimpleNamespace(id="p1", conversation_id="c1", sequence=1, timestamp=None)
+
+    class RenamedScoreAttrMemory:
+        def get_message_pieces(self, *, labels):
+            return [piece_ok]
+
+        def get_prompt_scores(self, *, prompt_ids):
+            # Missing `message_piece_id` (e.g. renamed in a future PyRIT release).
+            return [SimpleNamespace(prompt_request_response_id="p1")]
+
+    assert rescore._batch_load_conversations(results, RenamedScoreAttrMemory(), {"c1"}) is None
+
+    class MixedTimestampMemory:
+        def get_message_pieces(self, *, labels):
+            return [
+                SimpleNamespace(id="p1", conversation_id="c1", sequence=1, timestamp=datetime(2026, 12, 15, 10, 0)),
+                SimpleNamespace(id="p2", conversation_id="c1", sequence=1, timestamp=None),
+            ]
+
+    assert rescore._batch_load_conversations(results, MixedTimestampMemory(), {"c1"}) is None

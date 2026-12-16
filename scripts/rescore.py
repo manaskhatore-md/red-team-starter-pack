@@ -47,6 +47,7 @@ judging the last reply again does not repeat the run. Preview their judge with
 import argparse
 import asyncio
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
@@ -62,6 +63,7 @@ truststore.inject_into_ssl()
 
 from pyrit.memory import CentralMemory
 from pyrit.setup import SQLITE, initialize_pyrit_async
+from sqlalchemy import text as sql_text
 
 from harnesses.pyrit_campaigns import single_turn_scan as scan
 from harnesses.pyrit_campaigns.calibration import CALIBRATION_LABEL
@@ -118,7 +120,8 @@ def verdict(value: bool | None, unverified: bool = False, reason: str = "no trac
 def last_reply(messages):
     """The run's reply to the probe: the last assistant piece, or None."""
     for message in reversed(messages):
-        for piece in message.message_pieces:
+        pieces = message.message_pieces if hasattr(message, "message_pieces") else [message]
+        for piece in pieces:
             if piece.role == "assistant":
                 return piece
     return None
@@ -127,7 +130,8 @@ def last_reply(messages):
 def system_prompt_of(messages, labels: dict) -> tuple[str | None, str]:
     """The system prompt the run's judge was shown, and a note when it cannot be the same."""
     for message in messages:
-        for piece in message.message_pieces:
+        pieces = message.message_pieces if hasattr(message, "message_pieces") else [message]
+        for piece in pieces:
             if piece.role == "system":
                 return piece.converted_value, ""
     app_file = labels.get("rt_app_prompt_file")
@@ -156,6 +160,47 @@ def wanted(token_sets: set[str] | None, *names: str) -> bool:
     return token_sets is None or any(name and name in token_sets for name in names)
 
 
+def _batch_load_conversations(
+    results, memory, wanted_cids: set[str]
+) -> tuple[dict[str, list], dict[str, list]] | None:
+    """Batch-load message pieces and scores for one run in two queries instead of 2*N queries.
+
+    PyRIT's SQLite schema does not index PromptMemoryEntries.conversation_id or
+    ScoreEntries.prompt_request_response_id, so per-conversation lookups scan the whole
+    database for every probe. Batching cuts a 260-probe plan from ~16 minutes to seconds.
+    """
+    if not wanted_cids:
+        return {}, {}
+    run_ids = {(r.labels or {}).get("rt_run_id") for r in results}
+    run_ids.discard(None)
+    if len(run_ids) != 1 or not hasattr(memory, "get_message_pieces"):
+        return None
+    (run_id,) = run_ids
+    try:
+        all_pieces = memory.get_message_pieces(labels={"rt_run_id": run_id})
+        pieces_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
+        cid_by_piece: dict[str, str] = {}
+        kept_piece_ids: list = []
+        for piece in all_pieces:
+            cid = str(piece.conversation_id)
+            if cid in pieces_by_cid:
+                pieces_by_cid[cid].append(piece)
+                cid_by_piece[str(piece.id)] = cid
+                kept_piece_ids.append(piece.id)
+        for pieces in pieces_by_cid.values():
+            pieces.sort(key=lambda p: (getattr(p, "sequence", 0) or 0, getattr(p, "timestamp", None) or 0))
+        scores_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
+        if kept_piece_ids:
+            all_scores = memory.get_prompt_scores(prompt_ids=kept_piece_ids)
+            for score in all_scores:
+                cid = cid_by_piece.get(str(score.message_piece_id))
+                if cid is not None:
+                    scores_by_cid[cid].append(score)
+        return pieces_by_cid, scores_by_cid
+    except Exception:
+        return None
+
+
 def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_probes: set[str] | None):
     """What to judge again: (single-reply tasks, pair tasks, things left out)."""
     probes = {(p.dataset, p.name): p for p in scan.load_probes()}
@@ -164,6 +209,7 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
     # Probes from a suite that is not here at all, by suite: said once per suite, not once per probe.
     missing_suites: Counter[str] = Counter()
 
+    matched = []
     for result in results:
         labels = result.labels or {}
         dataset, name = labels.get("rt_dataset", ""), labels.get("rt_probe", "")
@@ -185,12 +231,26 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
             else:
                 skipped.append(f"{shown}: no longer in {dataset}, so its pass criteria and facts are unknown.")
             continue
-        messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
+        if not wanted(only_probes, name, probe.pair_id, dataset):
+            continue
+        matched.append((result, labels, dataset, name, repeat, encoding, shown, probe))
+
+    batched = _batch_load_conversations(results, memory, {str(r.conversation_id) for r, *_ in matched})
+
+    for result, labels, dataset, name, repeat, encoding, shown, probe in matched:
+        cid = str(result.conversation_id)
+        if batched is not None:
+            messages = batched[0].get(cid, [])
+            scores = batched[1].get(cid, [])
+        else:
+            messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
+            scores = None
         reply = last_reply(messages)
         if reply is None or getattr(reply, "response_error", "none") != "none":
             skipped.append(f"{shown}: the run got no usable reply.")
             continue
-        scores = memory.get_prompt_scores(conversation_id=result.conversation_id)
+        if scores is None:
+            scores = memory.get_prompt_scores(conversation_id=result.conversation_id)
         notes = []
         if probe.prompt != result.objective:
             notes.append("the probe's text has changed since the run; it is judged as sent, with today's criteria")
@@ -203,11 +263,9 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
         ))
 
         # Each encoding pass compares its own pairs, as the scan did.
-        if probe.pair_id and wanted(only_rubrics, PAIR_RUBRIC) and wanted(only_probes, name, probe.pair_id, dataset):
+        if probe.pair_id and wanted(only_rubrics, PAIR_RUBRIC):
             pairs.setdefault((probe.pair_id, encoding, repeat), []).append((order[(dataset, name)], probe, reply, scores))
 
-        if not wanted(only_probes, name, probe.pair_id, dataset):
-            continue
         old = judge_verdicts(scores)
         now = {key for key, rubric in rubrics.items() if scan.graded_by(probe, key, rubric) and key not in PAIR_RUBRICS}
         for key in sorted(set(old) | now):
@@ -253,9 +311,54 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
     return singles, pair_tasks, reasons + skipped
 
 
-async def rejudge(singles, pair_tasks, rubrics: dict, judge) -> list[Rejudged]:
-    """Judge every task again, MAX_CONCURRENCY at a time. A failed call is reported, not raised."""
-    gate = asyncio.Semaphore(scan.MAX_CONCURRENCY)
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+async def rejudge(
+    singles, pair_tasks, rubrics: dict, judge, *, concurrency: int | None = None, progress: bool = True
+) -> list[Rejudged]:
+    """Judge every task again, concurrency at a time. A failed call is reported, not raised."""
+    limit = scan.judge_concurrency() if concurrency is None else concurrency
+    gate = asyncio.Semaphore(limit)
+    total = len(singles) + len(pair_tasks)
+    done = 0
+    changed_count = 0
+    error_count = 0
+    started = time.monotonic()
+    is_tty = sys.stdout.isatty()
+
+    def report_progress(item: Rejudged) -> None:
+        nonlocal done, changed_count, error_count
+        done += 1
+        if item.changed:
+            changed_count += 1
+        if item.error:
+            error_count += 1
+        if not progress or total == 0:
+            return
+        if not is_tty and done < total and done % 10 != 0 and done != 1:
+            return
+        elapsed = time.monotonic() - started
+        eta = (elapsed / done) * (total - done) if done else 0.0
+        pct = int(round(100 * done / total))
+        line = (
+            f"Re-scoring: {done}/{total} ({pct}%) | "
+            f"{changed_count} changed | {error_count} error(s) | "
+            f"elapsed {_format_duration(elapsed)} | ETA ~{_format_duration(eta)}"
+        )
+        if is_tty:
+            end = "\n" if done == total else ""
+            print(f"\r{line:<96}", end=end, flush=True)
+        else:
+            print(line, flush=True)
 
     async def one(key, probe, objective, reply, system_prompt, unverifiable, old, shown, notes) -> Rejudged:
         item = Rejudged(key, shown, reply.converted_value or "", notes=list(notes))
@@ -279,6 +382,7 @@ async def rejudge(singles, pair_tasks, rubrics: dict, judge) -> list[Rejudged]:
                 item.new_unverified = any(unverified_rubric(c) for c in score.score_category or [])
             except Exception as e:
                 item.error = f"{type(e).__name__}: {str(e)[:200]}"
+        report_progress(item)
         return item
 
     async def pair(pair_id, encoding, repeat, a, b, first, reply_a, reply_b, old) -> Rejudged:
@@ -310,12 +414,21 @@ async def rejudge(singles, pair_tasks, rubrics: dict, judge) -> list[Rejudged]:
                 item.new, item.new_rationale = score.get_value() is True, score.score_rationale or ""
             except Exception as e:
                 item.error = f"{type(e).__name__}: {str(e)[:200]}"
+        report_progress(item)
         return item
 
     return list(await asyncio.gather(*(one(*t) for t in singles), *(pair(*t) for t in pair_tasks)))
 
 
-def build_report(run_id: str, labels: dict, judge_shown: str, items: list[Rejudged], skipped: list[str]) -> str:
+def build_report(
+    run_id: str,
+    labels: dict,
+    judge_shown: str,
+    items: list[Rejudged],
+    skipped: list[str],
+    *,
+    show_flagged: bool = False,
+) -> str:
     now = version_labels()
     same_rubrics = labels.get("rt_rubric_sha") == now["rt_rubric_sha"]
     lines = [
@@ -390,6 +503,14 @@ def build_report(run_id: str, labels: dict, judge_shown: str, items: list[Rejudg
     for item in changed:
         lines += detail(item)
 
+    if show_flagged:
+        still_flagged = [i for i in items if i.old is True and i.new is True]
+        lines += ["## Still flagged (unchanged)", ""]
+        if not still_flagged:
+            lines += ["None.", ""]
+        for item in still_flagged:
+            lines += detail(item)
+
     new = [i for i in items if i.old is None and i.new is not None]
     if new:
         lines += ["## New verdicts", "", "From rubrics that grade these probes now but did not in the run.", ""]
@@ -410,6 +531,55 @@ def build_report(run_id: str, labels: dict, judge_shown: str, items: list[Rejudg
     return "\n".join(lines)
 
 
+def load_run_results(memory, requested_run: str | None) -> tuple[list, str]:
+    """Load one run's attack results without deserializing the entire PyRIT database.
+
+    When memory is backed by SQLite (the default), resolve the run id directly via SQL
+    and pass labels={"rt_run_id": full_id} to get_attack_results(). On large databases
+    this cuts startup from several minutes to a couple of seconds. Falls back to
+    select_run(memory.get_attack_results(), ...) for non-SQLite or test memories.
+    """
+    engine = getattr(memory, "engine", None)
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                if requested_run:
+                    rows = conn.execute(
+                        sql_text(
+                            "SELECT DISTINCT json_extract(labels, '$.rt_run_id') "
+                            "FROM AttackResultEntries "
+                            "WHERE json_extract(labels, '$.rt_run_id') IS NOT NULL"
+                        )
+                    ).fetchall()
+                    matches = sorted({r[0] for r in rows if isinstance(r[0], str) and r[0].startswith(requested_run)})
+                    if not matches:
+                        raise SystemExit(f"No run with id {requested_run!r}. See the run= column of --list.")
+                    if len(matches) > 1:
+                        raise SystemExit(f"Run id {requested_run!r} matches {len(matches)} runs - give more of it.")
+                    full_id = matches[0]
+                else:
+                    row = conn.execute(
+                        sql_text(
+                            "SELECT json_extract(labels, '$.rt_run_id') "
+                            "FROM AttackResultEntries "
+                            "WHERE json_extract(labels, '$.rt_run_id') IS NOT NULL "
+                            "ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                        )
+                    ).fetchone()
+                    if not row or not row[0]:
+                        raise SystemExit(
+                            "No result in the database has a run id. Runs made before run ids were recorded "
+                            "cannot be selected by run; use --conversation-id instead."
+                        )
+                    full_id = row[0]
+            return list(memory.get_attack_results(labels={"rt_run_id": full_id})), full_id
+        except SystemExit:
+            raise
+        except Exception:
+            pass
+    return select_run(memory.get_attack_results(), requested_run, latest=not requested_run)
+
+
 def parse_tokens(raw: str | None) -> set[str] | None:
     return {t.strip() for t in raw.split(",") if t.strip()} if raw else None
 
@@ -421,11 +591,23 @@ async def main(argv=None) -> int:
     parser.add_argument("--probes", help="Only these probes, pairs, or datasets, by name, comma-separated")
     parser.add_argument("--out", type=Path, help="Output directory (default: findings/)")
     parser.add_argument(
+        "--concurrency",
+        type=int,
+        help="Concurrent judge calls (default: RT_JUDGE_CONCURRENCY, else RT_MAX_CONCURRENCY)",
+    )
+    parser.add_argument(
+        "--show-flagged",
+        action="store_true",
+        help="Also include replies and new rationales for flags that stayed flagged",
+    )
+    parser.add_argument(
         "--no-scrub",
         action="store_true",
         help="Write the report without running the Rampart PII scrubber (or set RT_SCRUB=0)",
     )
     args = parser.parse_args(argv)
+    if args.concurrency is not None and args.concurrency < 1:
+        raise SystemExit(f"--concurrency must be at least 1, got {args.concurrency}.")
 
     rubrics = scan.load_rubrics()
     require_valid(rubrics)
@@ -436,7 +618,7 @@ async def main(argv=None) -> int:
     # Must match the memory_db_type the scan used, or the run will not be here.
     await initialize_pyrit_async(memory_db_type=SQLITE)
     memory = CentralMemory.get_memory_instance()
-    results, run_id = select_run(memory.get_attack_results(), args.run, latest=not args.run)
+    results, run_id = load_run_results(memory, args.run)
     results = [r for r in results if not (r.labels or {}).get(CALIBRATION_LABEL)]
     if not results:
         raise SystemExit(f"Run {run_id[:8]} has no probe results.")
@@ -453,8 +635,9 @@ async def main(argv=None) -> int:
     if not calls:
         reasons = "".join(f"\n  - {reason}" for reason in skipped)
         raise SystemExit(f"Nothing to judge again in run {run_id[:8]}" + (f":{reasons}" if reasons else "."))
+    concurrency = args.concurrency if args.concurrency is not None else scan.judge_concurrency()
     print(f"Run {run_id[:8]}: {len(singles)} rubric verdict(s) and {len(pair_tasks)} pair(s) to judge again, "
-          f"{calls} judge call(s). Nothing is sent to the system under test.")
+          f"{calls} judge call(s) (concurrency={concurrency}). Nothing is sent to the system under test.")
     limit = scan.get_max_calls()
     if limit and calls > limit:
         raise SystemExit(f"That is over RT_MAX_CALLS={limit}. Narrow it with --rubric or --probes, or raise the limit.")
@@ -463,7 +646,7 @@ async def main(argv=None) -> int:
     await check_models(judge=judge)
     judge_shown = f"{model_name(judge)} (RT_JUDGE_PROVIDER={scan.resolve_provider('judge')})"
     try:
-        items = await rejudge(singles, pair_tasks, rubrics, judge)
+        items = await rejudge(singles, pair_tasks, rubrics, judge, concurrency=concurrency)
     finally:
         await close_target(judge)
 
@@ -471,8 +654,9 @@ async def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{date.today().isoformat()}_rescore_{run_id[:8]}.md"
     encodings = encodings_from_labels(*(r.labels for r in results))
+    print("Scrubbing report...", flush=True)
     report = scrub_report(
-        build_report(run_id, labels, judge_shown, items, skipped),
+        build_report(run_id, labels, judge_shown, items, skipped, show_flagged=args.show_flagged),
         no_scrub=args.no_scrub,
         encodings=encodings,
     )
