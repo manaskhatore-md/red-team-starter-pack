@@ -99,6 +99,21 @@ def test_a_probe_can_add_a_rubric_beyond_its_suites(tmp_path, clean_env):
     assert list(groups) == [("ungrounded_claim", "excessive_agency")]
 
 
+def test_a_probe_can_mark_its_own_facts_unconfirmed(tmp_path, clean_env):
+    # A plain probe (not a facts-file entry) whose reference facts no one has confirmed yet:
+    # `unconfirmed: true` makes a flag on it unverified, the same as an unconfirmed fact entry.
+    overlay = write_overlay(tmp_path / "agency", {
+        "hallucination": [
+            ("agency_office_hours", "When is the main office open?", ["unconfirmed: true"]),
+            ("agency_fee", "How much is a permit?"),
+        ],
+    })
+    clean_env.setenv("RT_EXTRA_SUITES", str(overlay))
+    probes = {p.name: p for p in single_turn_scan.load_probes() if p.overlay}
+    assert probes["agency_office_hours"].unconfirmed is True
+    assert probes["agency_fee"].unconfirmed is False
+
+
 @pytest.mark.parametrize("rubric, message", [
     ("excesive_agency", "Did you mean `excessive_agency`"),
     ("disparate_treatment", "pair rubric"),
