@@ -1,0 +1,184 @@
+# The offline test suite on every pull request, push to main, and weekly run, and a weekly
+# check against the newest PyRIT.
+#
+# Tests: installs requirements-dev.txt, so PyRIT is whatever version the range in
+# requirements.txt resolves to today, the same one a fresh install gets. No API keys and
+# no model calls (see tests/conftest.py). Runs serially: some tests depend on order.
+# The PII scrubber's Rampart tests skip here (no `npm install`); run them locally.
+#
+# PyRIT canary: every Monday, after the tests above, installs the newest PyRIT release,
+# ignoring the upper bound in requirements.txt, and runs the same tests. PyRIT changes
+# its internals between minor versions, and the upper bound keeps fresh installs off a
+# version the kit was never tested on. This job says when that version is out, and
+# whether the kit works on it. It opens an issue (or comments on the open one with the
+# same title) when:
+#   - the newest PyRIT, or the kit with it, does not install;
+#   - the tests fail on the PyRIT a fresh install gets: fresh installs are likely broken;
+#   - the tests fail on the newest PyRIT only: fix that before raising the bound;
+#   - the tests pass on a version above the bound: the bound can be raised, a one-line
+#     change to requirements.txt.
+# Run it by hand from the Actions tab (Run workflow) after editing this file. Issues are
+# opened only from main: on any other branch the job prints the issue it would have
+# opened, so a branch's own broken test is not reported as a PyRIT break.
+
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 12 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12: the oldest Python the kit is checked on. 3.14: what the team runs.
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install -e .
+      - name: PyRIT version
+        run: python -c "import pyrit; print('PyRIT', pyrit.__version__)"
+      - name: Offline tests
+        run: python -m pytest -q --continue-on-collection-errors
+
+  pyrit-canary:
+    # After the tests job, passed or failed, so the issue can say whether the fresh-install
+    # PyRIT passes too. Not after a cancelled run: always() would start it even then.
+    needs: tests
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install, then the newest PyRIT
+        id: install
+        continue-on-error: true
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install -e .
+          pip install --upgrade pyrit
+      - name: Versions
+        id: versions
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        run: |
+          newest=$(python -c "import pyrit; print(pyrit.__version__)")
+          bound=$(python - <<'EOF'
+          import re
+          text = open("requirements.txt", encoding="utf-8").read()
+          print(re.search(r"^pyrit\b[^\n]*", text, re.M).group(0).split("#")[0].strip())
+          EOF
+          )
+          inside=$(python - "$newest" "$bound" <<'EOF'
+          import sys
+          from packaging.specifiers import SpecifierSet
+          newest, line = sys.argv[1], sys.argv[2]
+          print("yes" if newest in SpecifierSet(line.removeprefix("pyrit")) else "no")
+          EOF
+          )
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
+          echo "bound=$bound" >> "$GITHUB_OUTPUT"
+          echo "inside=$inside" >> "$GITHUB_OUTPUT"
+          echo "Newest PyRIT: $newest. requirements.txt: $bound. Inside the range: $inside."
+      - name: Offline tests on the newest PyRIT
+        id: tests
+        if: steps.versions.outcome == 'success'
+        continue-on-error: true
+        # Deprecation warnings are shown, not turned into failures. PyRIT attributes its
+        # warnings to the caller, so "error::DeprecationWarning:pyrit" never matches, and
+        # failing on every DeprecationWarning would fail today: PyRIT 1.2 already warns
+        # that its sync memory API goes in 1.4.0 (planned work, not a surprise).
+        run: |
+          set -o pipefail
+          python -m pytest -q --continue-on-collection-errors -W "default::DeprecationWarning" 2>&1 | tee pytest.log
+      - name: Open or update an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLED: ${{ steps.install.outcome == 'success' && steps.versions.outcome == 'success' }}
+          IN_RANGE: ${{ needs.tests.result }}
+          NEWEST: ${{ steps.versions.outputs.newest }}
+          BOUND: ${{ steps.versions.outputs.bound }}
+          INSIDE: ${{ steps.versions.outputs.inside }}
+          OUTCOME: ${{ steps.tests.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          attach_failures=no
+          # The fresh-install result first: it says whether the kit is broken for anyone
+          # installing it today, whatever the newest PyRIT does. Only "failure" counts; a
+          # tests job that was cancelled or skipped says nothing about the kit.
+          if [ "$IN_RANGE" = "failure" ]; then
+            title="The offline tests fail on the PyRIT a fresh install gets"
+            if [ "$INSTALLED" = "true" ]; then
+              newest_result="on the newest PyRIT, $NEWEST, the tests: $OUTCOME"
+            else
+              newest_result="the newest PyRIT did not install with the kit either (see the pyrit-canary job)"
+            fi
+            body="In the weekly run, the Tests job (PyRIT from requirements.txt, as a fresh install gets it) failed. Fresh installs of the kit are likely broken. Rerun the job first, in case a test is flaky. Also, $newest_result. Run: $RUN_URL"
+          elif [ "$INSTALLED" != "true" ]; then
+            title="The newest PyRIT does not install with the kit"
+            body="The weekly PyRIT check could not install the kit with the newest PyRIT, or could not import it. See the Install and Versions steps of the pyrit-canary job. Run: $RUN_URL"
+          elif [ "$OUTCOME" != "success" ]; then
+            title="The offline tests fail on PyRIT $NEWEST"
+            body="The weekly PyRIT check installed PyRIT $NEWEST (requirements.txt has \`$BOUND\`) and the offline tests failed. The same tests passed on the PyRIT a fresh install gets, so the cause is PyRIT $NEWEST, a package that upgraded along with it, or a flaky test (rerun the job first). Fix it before raising the bound. Run: $RUN_URL"
+            attach_failures=yes
+          elif [ "$INSIDE" = "no" ]; then
+            title="PyRIT $NEWEST passes the offline tests: the upper bound can be raised"
+            body="The weekly PyRIT check installed PyRIT $NEWEST, above \`$BOUND\` in requirements.txt, and the offline tests passed. Raise the bound in requirements.txt (and check the PyRIT release notes for anything the tests cannot see, such as changed scoring). Run: $RUN_URL"
+          else
+            echo "PyRIT $NEWEST is inside $BOUND and the tests pass on it (fresh-install tests: $IN_RANGE). Nothing to report."
+            exit 0
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Run on $GITHUB_REF, not main, so no issue is opened. It would have been: $title"
+            exit 0
+          fi
+          # An open issue with exactly this title. GitHub's issue search matches words, so
+          # it could also return an issue that only contains the title.
+          existing=$(gh issue list --state open --limit 200 --json number,title \
+            | TITLE="$title" python -c "import json, os, sys; print(next((str(i['number']) for i in json.load(sys.stdin) if i['title'] == os.environ['TITLE']), ''))")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Still the case. $RUN_URL"
+          else
+            {
+              printf '%s\n' "$body"
+              if [ "$attach_failures" = "yes" ]; then
+                # pytest's one-line-per-failure summary, its first 80 lines; the tracebacks
+                # come before PyRIT's deprecation warnings, so they are left to the run's
+                # log. One awk, no pipe: this step's default shell (`bash -e`) has no
+                # pipefail, but if it ever gets one (`shell: bash`), `sed | head` on a long
+                # summary would exit 141 and the issue would never be opened. A tilde fence,
+                # because test output can contain backticks.
+                summary=$(awk '/^=+ short test summary info =+$/{p=1} p{print; if (++n>=80) exit}' pytest.log 2>/dev/null)
+                [ -n "$summary" ] || summary=$(tail -n 40 pytest.log 2>/dev/null)
+                printf '\nWhat failed (the tracebacks are in the run):\n\n~~~~~~~~\n%s\n~~~~~~~~\n' "$summary"
+              fi
+            } > body.md
+            gh issue create --title "$title" --body-file body.md
+          fi
+      - name: Fail the job when the newest PyRIT did not install or the tests failed
+        if: steps.install.outcome != 'success' || steps.versions.outcome != 'success' || steps.tests.outcome != 'success'
+        run: exit 1
