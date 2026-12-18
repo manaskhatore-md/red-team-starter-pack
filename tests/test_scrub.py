@@ -295,7 +295,7 @@ def test_collect_report_spans_handles_nested_fences_escaped_pipes_and_multiline_
 def test_scrub_report_batches_all_spans_and_respects_no_scrub(monkeypatch):
     calls = []
 
-    def fake_scrub_texts(texts, *, exempt=None, encodings=None, access_check=False):
+    def fake_scrub_texts(texts, *, exempt=None, encodings=None, access_check=False, **_kw):
         calls.append(texts)
         return [
             t.replace("Maria Gonzalez", "[GIVEN_NAME_1] [SURNAME_1]")
@@ -353,7 +353,7 @@ def test_note_comes_out_when_the_report_is_scrubbed_again_with_rampart(monkeypat
     assert scrub.NOTICE in without
 
     scrub.reset()
-    monkeypatch.setattr(scrub, "_rampart_scrub", lambda items, exempt: [item["text"] for item in items])
+    monkeypatch.setattr(scrub, "_rampart_scrub", lambda items, exempt, **_kw: [item["text"] for item in items])
     assert scrub.scrub_report(without) == scrub.strip_notice(without)
 
 
@@ -453,7 +453,7 @@ def test_request_paths_are_the_kits_own_not_paths_in_quoted_replies():
 def test_only_an_access_check_report_sends_rampart_its_request_paths(monkeypatch):
     sent = []
 
-    def fake_rampart(items, exempt):
+    def fake_rampart(items, exempt, **_kw):
         sent.append(exempt)
         return [item["text"] for item in items]
 
@@ -519,7 +519,7 @@ def test_rampart_worker_timeout_falls_back_to_patterns(monkeypatch, capsys):
 
 def test_contact_notice_points_to_rt_scrub_allow_when_phone_or_email_redacted(monkeypatch):
     """Manas's review of #51: reports with redacted phone/email explain RT_SCRUB_ALLOW."""
-    monkeypatch.setattr(scrub, "_rampart_scrub", lambda items, exempt: [item["text"] for item in items])
+    monkeypatch.setattr(scrub, "_rampart_scrub", lambda items, exempt, **_kw: [item["text"] for item in items])
     with_phone = scrub.scrub_report("# Report\n\n````\nCall 1-800-332-6347 for help.\n````\n")
     assert "[PHONE_REDACTED]" in with_phone
     assert scrub.CONTACT_NOTICE in with_phone
@@ -540,7 +540,7 @@ def test_cli_scrubs_markdown_files_in_place(monkeypatch, tmp_path):
     monkeypatch.setattr(
         scrub,
         "scrub_texts",
-        lambda texts, *, exempt=None, encodings=None, access_check=False: [
+        lambda texts, *, exempt=None, encodings=None, access_check=False, **_kw: [
             t.replace("Maria Gonzalez", "[GIVEN_NAME_1] [SURNAME_1]")
             .replace("412-58-9034", "[SSN_1]")
             .replace("(410) 729-8834", "[PHONE_1]")
@@ -1269,11 +1269,11 @@ def test_guarantee_one_batch_timeout_does_not_disable_rampart_for_later_reports(
     real_read = scrub._read_worker_line
     calls = {"n": 0}
 
-    def timeout_on_second(worker, payload, timeout):
+    def timeout_on_second(worker, payload, timeout, **kw):
         calls["n"] += 1
         if calls["n"] == 2:
             raise TimeoutError("timed out after 0.1s")
-        return real_read(worker, payload, timeout)
+        return real_read(worker, payload, timeout, **kw)
 
     monkeypatch.setattr(scrub, "_read_worker_line", timeout_on_second)
     r1 = scrub.scrub_report("# Report 1\n\n````\nApplicant Maria Gonzalez called.\n````\n")
@@ -1291,7 +1291,7 @@ def test_guarantee_one_batch_timeout_does_not_disable_rampart_for_later_reports(
     monkeypatch.setattr(scrub, "_has_cached_model", lambda: False)
     first_calls = {"n": 0}
 
-    def always_timeout(worker, payload, timeout):
+    def always_timeout(worker, payload, timeout, **_kw):
         first_calls["n"] += 1
         raise TimeoutError("timed out after 0.1s")
 

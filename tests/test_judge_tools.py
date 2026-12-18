@@ -607,7 +607,7 @@ def test_batch_load_conversations_returns_none_on_unexpected_attributes_or_sort_
             # Missing `message_piece_id` (e.g. renamed in a future PyRIT release).
             return [SimpleNamespace(prompt_request_response_id="p1")]
 
-    assert rescore._batch_load_conversations(results, RenamedScoreAttrMemory(), {"c1"}) is None
+    assert export_finding_report.batch_load_conversations(results, RenamedScoreAttrMemory(), {"c1"}) is None
 
     class UnsortableTimestampMemory:
         def get_message_pieces(self, *, labels):
@@ -616,4 +616,19 @@ def test_batch_load_conversations_returns_none_on_unexpected_attributes_or_sort_
                 SimpleNamespace(id="p2", conversation_id="c1", sequence=1, timestamp=None),
             ]
 
-    assert rescore._batch_load_conversations(results, UnsortableTimestampMemory(), {"c1"}) is None
+    assert export_finding_report.batch_load_conversations(results, UnsortableTimestampMemory(), {"c1"}) is None
+
+    from sqlalchemy.exc import OperationalError
+
+    class LockedDbMemory:
+        def get_message_pieces(self, *, labels):
+            raise OperationalError("SELECT ...", {}, Exception("database is locked"))
+
+    assert export_finding_report.batch_load_conversations(results, LockedDbMemory(), {"c1"}) is None
+
+    class UnexpectedBugMemory:
+        def get_message_pieces(self, *, labels):
+            raise KeyError("unexpected internal bug")
+
+    with pytest.raises(KeyError, match="unexpected internal bug"):
+        export_finding_report.batch_load_conversations(results, UnexpectedBugMemory(), {"c1"})

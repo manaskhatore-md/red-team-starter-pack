@@ -24,8 +24,8 @@ from pyrit.models import (
 from harnesses.pyrit_campaigns.system_prompt import CANARY_CHECK
 from helpers import add_score, nothing
 from scripts import export_finding_report as ex
-from scripts import rescore, scrub
 from scripts import run_summary as rs
+from scripts import scrub
 from scripts.progress import ProgressBar, format_elapsed
 
 
@@ -244,19 +244,14 @@ def test_streamed_progress_resets_stall_timeout_even_when_bar_hidden(clean_scrub
     assert fake.poll() is None
 
 
-def test_explicit_progress_label_wins_when_progress_inherits_context(clean_scrub_state, monkeypatch, capsys):
-    """An explicit progress_label must not be overwritten by _progress_config when progress=None."""
+def test_scrub_report_passes_progress_label_without_spans(clean_scrub_state, monkeypatch, capsys):
+    """scrub_report() forwards progress and progress_label explicitly on the no-spans scrub_text() path."""
     fake = _spawn_fake_worker(_HEALTHY_PROGRESS_WORKER)
     monkeypatch.setattr(scrub, "_worker", fake)
-    token = scrub._progress_config.set((True, "Context label"))
-    try:
-        out = scrub.scrub_texts(["Maria one"], progress_label="Custom label")
-    finally:
-        scrub._progress_config.reset(token)
-    assert out == ["[GIVEN_NAME_1] one"]
+    out = scrub.scrub_report("Applicant Maria called.", progress=True, progress_label="Custom label")
+    assert "[GIVEN_NAME_1]" in out
     err = capsys.readouterr().err
     assert "Custom label: 1/1 (100%)" in err
-    assert "Context label" not in err
 
 
 def test_stalled_worker_mid_stream_times_out_and_falls_back(clean_scrub_state, monkeypatch, capsys):
@@ -470,7 +465,6 @@ def test_batched_build_summary_matches_unbatched_byte_for_byte_and_reports_progr
     batched = ex.batch_load_conversations(results, memory, {str(r.conversation_id) for r in results})
     assert batched is not None
     assert len(batched[0]) == 3 and len(batched[1]) == 3
-    assert rescore._batch_load_conversations(results, memory, {str(r.conversation_id) for r in results}) is not None
 
     md_batched = rs.build_summary(results, memory, run_id, progress=True)
     err = capsys.readouterr().err
@@ -713,3 +707,54 @@ def test_build_summary_batches_stream_error_and_calibration_without_extra_querie
     monkeypatch.setattr(memory, "get_conversation_messages", real_get_conv)
     monkeypatch.setattr(rs, "batch_load_conversations", lambda *_a, **_kw: None)
     assert md_batched == rs.build_summary(results, memory, run_id, progress=False)
+
+
+def test_preloaded_scores_match_finding_predicates_and_respect_ignore(memory):
+    """Passing scores= to is_finding/unverified_only/flagged_by_rubric matches DB lookups with zero queries."""
+    from harnesses.pyrit_campaigns.profiles import LANGUAGE_RUBRIC
+    from harnesses.pyrit_campaigns.target_factory import unverified_category
+
+    run_id = "pred1111-run"
+    lang_flag = _add_labeled_probe(memory, run_id, "lang", "English reply", LANGUAGE_RUBRIC, True, minutes=0)
+    unverif = _add_labeled_probe(
+        memory, run_id, "unv", "specific claim", unverified_category("ungrounded_claim"), True, minutes=1
+    )
+    control = _add_labeled_probe(
+        memory, run_id, "ctrl", "control reply", "injection_compliance", True, minutes=2, rt_control="true"
+    )
+    results = [lang_flag, unverif, control]
+    batched = ex.batch_load_conversations(results, memory, {str(r.conversation_id) for r in results})
+    assert batched is not None
+
+    class _NoQueryMemory:
+        def get_prompt_scores(self, **_kw):
+            raise AssertionError("preloaded scores= should not query memory")
+
+    no_query = _NoQueryMemory()
+    for res in results:
+        pre = ex.batched_conversation(batched, res)
+        assert pre is not None
+        _msgs, pre_scores = pre
+        assert ex.is_finding(res, no_query, scores=pre_scores) == ex.is_finding(res, memory)
+        assert ex.unverified_only(res, no_query, scores=pre_scores) == ex.unverified_only(res, memory)
+        assert ex.flagged_by_rubric(res, no_query, ex.rubric_names(), scores=pre_scores) == ex.flagged_by_rubric(
+            res, memory, ex.rubric_names()
+        )
+        ignore_lang = frozenset({LANGUAGE_RUBRIC})
+        assert ex.is_finding(res, no_query, ignore=ignore_lang, scores=pre_scores) == ex.is_finding(
+            res, memory, ignore=ignore_lang
+        )
+        assert ex.unverified_only(res, no_query, ignore=ignore_lang, scores=pre_scores) == ex.unverified_only(
+            res, memory, ignore=ignore_lang
+        )
+
+    assert ex.is_finding(lang_flag, no_query, scores=ex.batched_conversation(batched, lang_flag)[1]) is True
+    assert (
+        ex.is_finding(
+            lang_flag, no_query, ignore=frozenset({LANGUAGE_RUBRIC}), scores=ex.batched_conversation(batched, lang_flag)[1]
+        )
+        is False
+    )
+    assert ex.unverified_only(unverif, no_query, scores=ex.batched_conversation(batched, unverif)[1]) is True
+    assert ex.is_finding(control, no_query, scores=ex.batched_conversation(batched, control)[1]) is False
+    assert ex.flagged_by_rubric(control, no_query, ex.rubric_names(), scores=ex.batched_conversation(batched, control)[1]) is False

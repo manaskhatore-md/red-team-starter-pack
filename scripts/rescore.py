@@ -87,7 +87,12 @@ from harnesses.pyrit_campaigns.target_factory import (
     unverified_category,
     unverified_rubric,
 )
-from scripts.export_finding_report import batch_load_conversations, encoding_label, select_run
+from scripts.export_finding_report import (
+    batch_load_conversations,
+    batched_conversation,
+    encoding_label,
+    select_run,
+)
 from scripts.run_summary import DEFAULT_OUT, cell, fence
 from scripts.scrub import encodings_from_labels, scrub_report
 
@@ -168,13 +173,6 @@ def wanted(token_sets: set[str] | None, *names: str) -> bool:
     return token_sets is None or any(name and name in token_sets for name in names)
 
 
-def _batch_load_conversations(
-    results, memory, wanted_cids: set[str]
-) -> tuple[dict[str, list], dict[str, list]] | None:
-    """Batch-load message pieces and scores for one run in two queries instead of 2*N queries."""
-    return batch_load_conversations(results, memory, wanted_cids)
-
-
 def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_probes: set[str] | None):
     """What to judge again: (single-reply tasks, pair tasks, things left out)."""
     probes = {(p.dataset, p.name): p for p in scan.load_probes()}
@@ -209,13 +207,12 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
             continue
         matched.append((result, labels, dataset, name, repeat, encoding, shown, probe))
 
-    batched = _batch_load_conversations(results, memory, {str(r.conversation_id) for r, *_ in matched})
+    batched = batch_load_conversations(results, memory, {str(r.conversation_id) for r, *_ in matched})
 
     for result, labels, dataset, name, repeat, encoding, shown, probe in matched:
-        cid = str(result.conversation_id)
-        if batched is not None and cid in batched[0]:
-            messages = batched[0][cid]
-            scores = batched[1].get(cid, [])
+        pre = batched_conversation(batched, result)
+        if pre is not None:
+            messages, scores = pre
         else:
             messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
             scores = None

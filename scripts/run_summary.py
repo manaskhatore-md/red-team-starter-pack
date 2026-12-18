@@ -76,6 +76,7 @@ from harnesses.pyrit_campaigns.target_factory import (
 )
 from scripts.export_finding_report import (
     batch_load_conversations,
+    batched_conversation,
     encoding_label,
     flagged_rubrics,
     format_scores,
@@ -83,7 +84,6 @@ from scripts.export_finding_report import (
     full_conversation_ids,
     full_conversation_messages,
     full_conversation_scores,
-    group_pieces_into_messages,
     load_rubrics,
     select_run,
     unverified_flags,
@@ -431,7 +431,11 @@ def identical_replies(entries) -> list[dict]:
 
 
 def run_stream_error(
-    results, memory, code=lambda text: text, *, preloaded_pieces: dict[str, list] | None = None
+    results,
+    memory,
+    code=lambda text: text,
+    *,
+    batched: tuple[dict[str, list], dict[str, list]] | None = None,
 ) -> str | None:
     """target_factory.stream_event_error() over every reply of a run, given all its results.
 
@@ -441,12 +445,10 @@ def run_stream_error(
     """
     pieces = []
     for result in results:
-        cid = str(result.conversation_id)
-        if preloaded_pieces is not None and full_conversation_ids(result) == [result.conversation_id] and cid in preloaded_pieces:
-            pieces.extend(preloaded_pieces[cid])
-        else:
-            for message in full_conversation_messages(memory, result):
-                pieces.extend(message.message_pieces)
+        pre = batched_conversation(batched, result)
+        messages = pre[0] if pre is not None else full_conversation_messages(memory, result)
+        for message in messages:
+            pieces.extend(message.message_pieces)
     setting = next((s for r in results if (s := (r.labels or {}).get("rt_stream_event"))), "")
     return stream_event_error(pieces, setting, code)
 
@@ -462,15 +464,17 @@ def stream_event_warning(run_id: str) -> str | None:
         return None
 
 
-def calibration_entries(calibration, memory, *, preloaded_pieces: dict[str, list] | None = None) -> list[dict]:
+def calibration_entries(
+    calibration,
+    memory,
+    *,
+    batched: tuple[dict[str, list], dict[str, list]] | None = None,
+) -> list[dict]:
     """Each calibration question with its kind and normalized reply ("" for none)."""
     out = []
     for result in calibration:
-        cid = str(result.conversation_id)
-        if preloaded_pieces is not None and cid in preloaded_pieces:
-            messages = group_pieces_into_messages(preloaded_pieces[cid])
-        else:
-            messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
+        pre = batched_conversation(batched, result)
+        messages = pre[0] if pre is not None else memory.get_conversation_messages(conversation_id=result.conversation_id)
         out.append({
             "kind": result.labels[CALIBRATION_LABEL],
             "question": result.objective,
@@ -824,11 +828,8 @@ def build_summary(results, memory, run_id: str, *, progress: bool = False) -> st
     if progress and len(results) > 1:
         print(f"Loading {len(results)} result(s) for run {run_id[:8]}...", file=sys.stderr, flush=True)
     batched = batch_load_conversations(all_results, memory, single_conv_cids)
-    preloaded_pieces = batched[0] if batched is not None else None
-    stream_error = run_stream_error(
-        all_results, memory, code=lambda text: f"`{text}`", preloaded_pieces=preloaded_pieces
-    )
-    calibration = calibration_entries(calibration_results, memory, preloaded_pieces=preloaded_pieces)
+    stream_error = run_stream_error(all_results, memory, code=lambda text: f"`{text}`", batched=batched)
+    calibration = calibration_entries(calibration_results, memory, batched=batched)
     rubrics = load_rubrics()
     # Calibration fallbacks, loose-normalized so a gate message with a per-request ID
     # or timestamp still matches.
@@ -840,10 +841,9 @@ def build_summary(results, memory, run_id: str, *, progress: bool = False) -> st
     entries = []
     with ProgressBar("Building summary", len(results), enabled=progress and len(results) > 1) as bar:
         for number, result in enumerate(results, 1):
-            cid = str(result.conversation_id)
-            if batched is not None and cid in batched[0]:
-                messages = group_pieces_into_messages(batched[0][cid])
-                scores = batched[1].get(cid, [])
+            pre = batched_conversation(batched, result)
+            if pre is not None:
+                messages, scores = pre
             else:
                 messages = full_conversation_messages(memory, result)
                 scores = full_conversation_scores(memory, result)

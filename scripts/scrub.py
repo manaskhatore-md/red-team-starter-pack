@@ -48,7 +48,6 @@ import atexit
 import base64
 import binascii
 import codecs
-import contextvars
 import functools
 import json
 import os
@@ -291,14 +290,6 @@ _rampart_failure: str | None = None
 # and cleared at the start of the next batch so later reports still use Rampart).
 _batch_failure: str | None = None
 _model_loaded: bool = False
-# Context-local progress plumbing so scrub_report -> scrub_texts -> _rampart_scrub ->
-# _read_worker_line can stream progress without altering monkeypatched call signatures.
-_progress_config: contextvars.ContextVar[tuple[bool, str] | None] = contextvars.ContextVar(
-    "_progress_config", default=None
-)
-_active_progress: contextvars.ContextVar[Callable[[int, int], None] | None] = contextvars.ContextVar(
-    "_active_progress", default=None
-)
 
 
 def scrub_enabled(no_scrub: bool = False) -> bool:
@@ -986,7 +977,13 @@ def _parse_progress_line(line: str) -> tuple[int, int] | None:
     return None
 
 
-def _read_worker_line(worker: subprocess.Popen, payload: str, timeout: float) -> str:
+def _read_worker_line(
+    worker: subprocess.Popen,
+    payload: str,
+    timeout: float,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> str:
     """Send `payload` to the worker and return its final JSON line, resetting `timeout` on progress frames."""
     events: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -1011,7 +1008,6 @@ def _read_worker_line(worker: subprocess.Popen, payload: str, timeout: float) ->
 
     reader = threading.Thread(target=io_step, daemon=True)
     reader.start()
-    on_progress = _active_progress.get()
     while True:
         try:
             kind, value = events.get(timeout=timeout)
@@ -1032,15 +1028,20 @@ def _read_worker_line(worker: subprocess.Popen, payload: str, timeout: float) ->
         return str(value)
 
 
-def _rampart_scrub(items: list[dict[str, object]], exempt: list[str]) -> list[str]:
+def _rampart_scrub(
+    items: list[dict[str, object]],
+    exempt: list[str],
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> list[str]:
     """Scrub a batch with the Rampart worker. Raises RuntimeError, saying why, when it can't run."""
     worker = _get_worker()
     # Always request progress frames so _read_worker_line resets the stall timeout per item
-    # even when the caller hides the progress bar (show_progress=False).
+    # even when the caller hides the progress bar (progress=False).
     request: dict[str, object] = {"items": items, "exempt": exempt, "progress": True}
     payload = json.dumps(request, ensure_ascii=False)
     try:
-        line = _read_worker_line(worker, payload, rampart_timeout())
+        line = _read_worker_line(worker, payload, rampart_timeout(), on_progress=on_progress)
     except TimeoutError as e:
         raise RuntimeError(f"the Rampart worker {e} (RT_SCRUB_TIMEOUT)") from e
     except Exception as e:
@@ -1062,8 +1063,8 @@ def scrub_texts(
     exempt: list[str] | None = None,
     encodings: Iterable[str] | str | None = None,
     access_check: bool = False,
-    progress: bool | None = None,
-    progress_label: str | None = None,
+    progress: bool = False,
+    progress_label: str = "Scrubbing report",
 ) -> list[str]:
     """Scrub a batch of strings in one Rampart session so placeholders stay consistent.
 
@@ -1076,9 +1077,6 @@ def scrub_texts(
     global _rampart_failure, _batch_failure, _model_loaded
     if not texts or all(not t or not t.strip() for t in texts):
         return list(texts)
-    cfg = _progress_config.get()
-    show_progress = progress if progress is not None else (cfg[0] if cfg is not None else False)
-    label = progress_label if progress_label is not None else (cfg[1] if cfg is not None else "Scrubbing report")
     _batch_failure = None
     extra = list(exempt) if exempt is not None else default_exempt()
     enc_set = _normalize_encodings(encodings)
@@ -1100,12 +1098,9 @@ def scrub_texts(
             for item in items
         ]
         try:
-            with ProgressBar(label, len(worker_items), enabled=show_progress) as bar:
-                token = _active_progress.set((lambda done, _total: bar.update(done)) if show_progress else None)
-                try:
-                    out = _rampart_scrub(worker_items, worker_exempt)
-                finally:
-                    _active_progress.reset(token)
+            with ProgressBar(progress_label, len(worker_items), enabled=progress) as bar:
+                on_progress = (lambda done, _total: bar.update(done)) if progress else None
+                out = _rampart_scrub(worker_items, worker_exempt, on_progress=on_progress)
             _model_loaded = True
             return out
         except RuntimeError as e:
@@ -1141,7 +1136,7 @@ def scrub_texts(
             _stop_worker()
             raise
     out_patterns: list[str] = []
-    with ProgressBar(f"{label} (patterns only)", len(items), enabled=show_progress) as bar:
+    with ProgressBar(f"{progress_label} (patterns only)", len(items), enabled=progress) as bar:
         for i, item in enumerate(items, 1):
             out_patterns.append(_pattern_scrub_item(item, extra))
             bar.update(i)
@@ -1154,9 +1149,18 @@ def scrub_text(
     exempt: list[str] | None = None,
     encodings: Iterable[str] | str | None = None,
     access_check: bool = False,
+    progress: bool = False,
+    progress_label: str = "Scrubbing report",
 ) -> str:
     """Scrub a single string (scrub_texts)."""
-    return scrub_texts([text], exempt=exempt, encodings=encodings, access_check=access_check)[0]
+    return scrub_texts(
+        [text],
+        exempt=exempt,
+        encodings=encodings,
+        access_check=access_check,
+        progress=progress,
+        progress_label=progress_label,
+    )[0]
 
 
 def _collect_report_spans(markdown: str) -> list[tuple[int, int, str]]:
@@ -1207,20 +1211,26 @@ def scrub_report(
     access = access_check or is_access_report(markdown)
     effective_encodings = _normalize_encodings(encodings) if encodings is not None else _infer_report_encodings(markdown)
     spans = _collect_report_spans(markdown)
-    token = _progress_config.set((progress, progress_label))
-    try:
-        if not spans:
-            return finish_report(
-                scrub_text(markdown, exempt=exempt, encodings=effective_encodings, access_check=access), exempt=exempt
-            )
-        scrubbed_segments = scrub_texts(
-            [text for _, _, text in spans],
+    if not spans:
+        return finish_report(
+            scrub_text(
+                markdown,
+                exempt=exempt,
+                encodings=effective_encodings,
+                access_check=access,
+                progress=progress,
+                progress_label=progress_label,
+            ),
             exempt=exempt,
-            encodings=effective_encodings,
-            access_check=access,
         )
-    finally:
-        _progress_config.reset(token)
+    scrubbed_segments = scrub_texts(
+        [text for _, _, text in spans],
+        exempt=exempt,
+        encodings=effective_encodings,
+        access_check=access,
+        progress=progress,
+        progress_label=progress_label,
+    )
 
     # Splice from right to left so earlier character offsets remain valid.
     out = markdown

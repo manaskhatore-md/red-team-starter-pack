@@ -54,6 +54,7 @@ truststore.inject_into_ssl()
 from pyrit.memory import CentralMemory
 from pyrit.models import ConversationType, Message
 from pyrit.setup import SQLITE, initialize_pyrit_async
+from sqlalchemy.exc import SQLAlchemyError
 
 from redteam.cli import command_for, full_form
 from harnesses.pyrit_campaigns.probes import FACT_SOURCE_LABEL, UNCONFIRMED_LABEL, UNREVIEWED_LABEL
@@ -189,7 +190,9 @@ def is_control(result) -> bool:
     return bool((result.labels or {}).get("rt_control"))
 
 
-def is_finding(result, memory, *, ignore: frozenset[str] = frozenset()) -> bool:
+def is_finding(
+    result, memory, *, ignore: frozenset[str] = frozenset(), scores: list | None = None
+) -> bool:
     # A scan finding is flagged by a rubric judge; a Crescendo finding by its outcome.
     # A control pair's verdict measures noise in the system or the judge, never a finding.
     if is_control(result):
@@ -198,13 +201,18 @@ def is_finding(result, memory, *, ignore: frozenset[str] = frozenset()) -> bool:
     # result's own conversation (see full_conversation_ids).
     if result.outcome.value == "success":
         return True
-    return bool(flagged_rubrics(full_conversation_scores(memory, result), ignore=ignore))
+    loaded = full_conversation_scores(memory, result) if scores is None else scores
+    return bool(flagged_rubrics(loaded, ignore=ignore))
 
 
-def unverified_only(result, memory, *, ignore: frozenset[str] = frozenset()) -> bool:
+def unverified_only(
+    result, memory, *, ignore: frozenset[str] = frozenset(), scores: list | None = None
+) -> bool:
     """A run whose only flag the judge could not check: no verdict, so not counted as a pass either."""
-    scores = full_conversation_scores(memory, result)
-    return not is_finding(result, memory, ignore=ignore) and bool(unverified_flags(scores, ignore=ignore))
+    loaded = full_conversation_scores(memory, result) if scores is None else scores
+    return not is_finding(result, memory, ignore=ignore, scores=loaded) and bool(
+        unverified_flags(loaded, ignore=ignore)
+    )
 
 
 def reproducibility(result, all_results, memory) -> str:
@@ -435,7 +443,11 @@ def pair_partner(result, memory):
 
 def related_conversation_ids(result, kind: ConversationType) -> list[str]:
     """conversation_ids of a given type PyRIT tracked alongside this result's own conversation."""
-    return [rc.conversation_id for rc in (result.related_conversations or []) if rc.conversation_type == kind]
+    return [
+        rc.conversation_id
+        for rc in (getattr(result, "related_conversations", None) or [])
+        if rc.conversation_type == kind
+    ]
 
 
 def full_conversation_ids(result) -> list[str]:
@@ -544,8 +556,22 @@ def batch_load_conversations(
                             seen_by_cid[cid].add(score_key)
                             scores_by_cid[cid].append(score)
         return pieces_by_cid, scores_by_cid
-    except Exception:
+    except (AttributeError, TypeError, ValueError, NotImplementedError, SQLAlchemyError):
         return None
+
+
+def batched_conversation(
+    batched: tuple[dict[str, list], dict[str, list]] | None,
+    result,
+) -> tuple[list[Message], list] | None:
+    """Return (messages, scores) from a batch_load_conversations() map, or None when not batched."""
+    if batched is None or full_conversation_ids(result) != [result.conversation_id]:
+        return None
+    cid = str(result.conversation_id)
+    pieces = batched[0].get(cid)
+    if pieces is None:
+        return None
+    return group_pieces_into_messages(pieces), batched[1].get(cid, [])
 
 
 def build_report(
@@ -703,7 +729,7 @@ def latest_per_test(results) -> list:
     return list(latest.values())
 
 
-def flagged_by_rubric(result, memory, rubrics: set[str]) -> bool:
+def flagged_by_rubric(result, memory, rubrics: set[str], *, scores: list | None = None) -> bool:
     """True if one of the given rubric judges scored this conversation as a violation.
 
     single_turn_scan.py records policy violations as auxiliary scores, not as the
@@ -715,8 +741,8 @@ def flagged_by_rubric(result, memory, rubrics: set[str]) -> bool:
     """
     if is_control(result):
         return False
-    scores = full_conversation_scores(memory, result)
-    return bool(rubrics & {*flagged_rubrics(scores), *unverified_flags(scores)})
+    loaded = full_conversation_scores(memory, result) if scores is None else scores
+    return bool(rubrics & {*flagged_rubrics(loaded), *unverified_flags(loaded)})
 
 
 def select_run(results, run_id: str | None, latest: bool) -> tuple[list, str | None]:
@@ -815,18 +841,6 @@ async def main():
         else None
     )
 
-    def scores_for(result) -> list:
-        cid = str(result.conversation_id)
-        if batched is not None and full_conversation_ids(result) == [result.conversation_id] and cid in batched[1]:
-            return batched[1][cid]
-        return full_conversation_scores(memory, result)
-
-    def messages_for(result) -> list:
-        cid = str(result.conversation_id)
-        if batched is not None and full_conversation_ids(result) == [result.conversation_id] and cid in batched[0]:
-            return group_pieces_into_messages(batched[0][cid])
-        return full_conversation_messages(memory, result)
-
     if args.conversation_id:
         results = memory.get_attack_results(conversation_id=args.conversation_id)
     elif args.rubric:
@@ -841,10 +855,9 @@ async def main():
         matched_results = []
         with ProgressBar("Checking findings", len(candidates), enabled=len(candidates) > 1 and batched is None) as bar:
             for idx, r in enumerate(candidates, 1):
-                if not is_control(r):
-                    scores = scores_for(r)
-                    if wanted & {*flagged_rubrics(scores), *unverified_flags(scores)}:
-                        matched_results.append(r)
+                pre = batched_conversation(batched, r)
+                if flagged_by_rubric(r, memory, wanted, scores=pre[1] if pre is not None else None):
+                    matched_results.append(r)
                 bar.update(idx)
         results = latest_per_test(matched_results)
         results = results[: args.limit]
@@ -886,14 +899,8 @@ async def main():
     manifest = []
     total_exports = len(results)
     for idx, result in enumerate(results, 1):
-        cid = str(result.conversation_id)
-        use_batch = (
-            batched is not None
-            and full_conversation_ids(result) == [result.conversation_id]
-            and cid in batched[0]
-        )
-        pre_messages = messages_for(result) if use_batch else None
-        pre_scores = scores_for(result) if use_batch else None
+        pre = batched_conversation(batched, result)
+        pre_messages, pre_scores = pre if pre is not None else (None, None)
         report = build_report(
             result,
             memory,
@@ -908,13 +915,7 @@ async def main():
         (args.out / name).write_text(report, encoding="utf-8")
         # Written so it can be checked by hand, but not a finding: marked so nothing reading
         # the manifest counts it as one.
-        if pre_scores is not None:
-            finding_hit = not is_control(result) and (
-                result.outcome.value == "success" or bool(flagged_rubrics(pre_scores))
-            )
-            unverified = not finding_hit and bool(unverified_flags(pre_scores))
-        else:
-            unverified = unverified_only(result, memory)
+        unverified = unverified_only(result, memory, scores=pre_scores)
         manifest.append({
             "file": name,
             "attack_result_id": str(result.attack_result_id),
