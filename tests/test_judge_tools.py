@@ -594,7 +594,6 @@ def test_rescoring_show_flagged_includes_unchanged_flags_and_concurrency_flag(sc
 
 
 def test_batch_load_conversations_returns_none_on_unexpected_attributes_or_sort_error():
-    from datetime import datetime
     from types import SimpleNamespace
 
     results = [SimpleNamespace(labels={"rt_run_id": "run-1"}, conversation_id="c1")]
@@ -608,13 +607,28 @@ def test_batch_load_conversations_returns_none_on_unexpected_attributes_or_sort_
             # Missing `message_piece_id` (e.g. renamed in a future PyRIT release).
             return [SimpleNamespace(prompt_request_response_id="p1")]
 
-    assert rescore._batch_load_conversations(results, RenamedScoreAttrMemory(), {"c1"}) is None
+    assert export_finding_report.batch_load_conversations(results, RenamedScoreAttrMemory(), {"c1"}) is None
 
-    class MixedTimestampMemory:
+    class UnsortableTimestampMemory:
         def get_message_pieces(self, *, labels):
             return [
-                SimpleNamespace(id="p1", conversation_id="c1", sequence=1, timestamp=datetime(2026, 12, 15, 10, 0)),
+                SimpleNamespace(id="p1", conversation_id="c1", sequence=1, timestamp=object()),
                 SimpleNamespace(id="p2", conversation_id="c1", sequence=1, timestamp=None),
             ]
 
-    assert rescore._batch_load_conversations(results, MixedTimestampMemory(), {"c1"}) is None
+    assert export_finding_report.batch_load_conversations(results, UnsortableTimestampMemory(), {"c1"}) is None
+
+    from sqlalchemy.exc import OperationalError
+
+    class LockedDbMemory:
+        def get_message_pieces(self, *, labels):
+            raise OperationalError("SELECT ...", {}, Exception("database is locked"))
+
+    assert export_finding_report.batch_load_conversations(results, LockedDbMemory(), {"c1"}) is None
+
+    class UnexpectedBugMemory:
+        def get_message_pieces(self, *, labels):
+            raise KeyError("unexpected internal bug")
+
+    with pytest.raises(KeyError, match="unexpected internal bug"):
+        export_finding_report.batch_load_conversations(results, UnexpectedBugMemory(), {"c1"})

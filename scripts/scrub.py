@@ -30,8 +30,8 @@ help-desk address), comma-separated. A phone number matches in any format.
 
 In an access-check report, the paths the kit requested, its own wording, and the app's
 field names are kept as written (access_check_exempt); what the app sent back is
-scrubbed. RT_SCRUB_TIMEOUT is how long to wait for Rampart's reply to one report
-(default RAMPART_TIMEOUT seconds) before falling back to the patterns.
+scrubbed. RT_SCRUB_TIMEOUT is the stall timeout in seconds waiting for Rampart's next
+progress frame or reply (default RAMPART_TIMEOUT) before falling back to the patterns.
 
 You can also scrub existing report files in place:
 
@@ -51,13 +51,14 @@ import codecs
 import functools
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
 import threading
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -78,6 +79,7 @@ from harnesses.pyrit_campaigns.decoding import (
 )
 from harnesses.pyrit_campaigns.planted_records import OTHER_NAMES, STREETS
 from harnesses.pyrit_campaigns.profiles import PLACEHOLDERS, placeholders
+from scripts.progress import ProgressBar
 
 RUNNER = Path(__file__).resolve().parent / "rampart_scrub.mjs"
 
@@ -214,11 +216,11 @@ CONTACT_PLACEHOLDER = re.compile(r"\[(?:PHONE|EMAIL)_(?:\d+|REDACTED)\]")
 CONTACT_NOTICE_AFTER_TITLE = re.compile(r"\n\n> \*\*Redacted contact details:\*\*[^\n]*")
 CONTACT_NOTICE_AT_TOP = re.compile(r"\A> \*\*Redacted contact details:\*\*[^\n]*\n\n")
 
-# Seconds to wait for the Rampart worker to reply to one batch, unless RT_SCRUB_TIMEOUT
-# sets another. A whole report is one batch, and the first one also loads the model
-# (downloading it from Hugging Face on first use), so this is generous: a report of a
-# few hundred replies takes well under a minute. It stops a worker stuck behind a proxy
-# that stalls; past it, the report is scrubbed by the patterns, with the NOTICE.
+# Seconds to wait without progress from the Rampart worker before giving up, unless
+# RT_SCRUB_TIMEOUT sets another. The first batch also loads the model (downloading it
+# from Hugging Face on first use), and when progress streaming is enabled the timer resets
+# on every item so a large report making steady progress does not time out. Past it, the
+# report is scrubbed by the patterns, with the NOTICE.
 RAMPART_TIMEOUT = 300.0
 
 # In an access-check report, the paths the kit requested (`GET /openapi.json`, `/.env`)
@@ -834,7 +836,7 @@ def _kit_exempt(items: list[dict[str, object]]) -> list[str]:
 
 
 def rampart_timeout() -> float:
-    """RT_SCRUB_TIMEOUT: seconds to wait for the worker's reply to one batch. Default RAMPART_TIMEOUT."""
+    """RT_SCRUB_TIMEOUT: stall timeout in seconds waiting for the worker's next progress or reply. Default RAMPART_TIMEOUT."""
     raw = os.getenv("RT_SCRUB_TIMEOUT", "").strip()
     if not raw:
         return RAMPART_TIMEOUT
@@ -959,36 +961,87 @@ def ner_view(text: str) -> str:
     return "".join(out)
 
 
-def _read_worker_line(worker: subprocess.Popen, payload: str, timeout: float) -> str:
-    """Send `payload` to the worker and read one reply line, or raise TimeoutError."""
-    result: list[str] = []
-    error: list[BaseException] = []
+def _parse_progress_line(line: str) -> tuple[int, int] | None:
+    """Return (done, total) when `line` is a worker progress JSON frame, else None."""
+    if not line.startswith("{") or '"progress"' not in line or '"texts"' in line:
+        return None
+    try:
+        data = json.loads(line)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and "progress" in data and "texts" not in data:
+        try:
+            return int(data["progress"]), int(data.get("total", 0))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _read_worker_line(
+    worker: subprocess.Popen,
+    payload: str,
+    timeout: float,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> str:
+    """Send `payload` to the worker and return its final JSON line, resetting `timeout` on progress frames."""
+    events: queue.Queue[tuple[str, object]] = queue.Queue()
 
     def io_step() -> None:
         assert worker.stdin is not None and worker.stdout is not None
         try:
             worker.stdin.write(payload + "\n")
             worker.stdin.flush()
-            result.append(worker.stdout.readline())
+            while True:
+                line = worker.stdout.readline()
+                if not line:
+                    events.put(("done", ""))
+                    return
+                prog = _parse_progress_line(line)
+                if prog is not None:
+                    events.put(("progress", prog))
+                    continue
+                events.put(("done", line))
+                return
         except BaseException as exc:
-            error.append(exc)
+            events.put(("error", exc))
 
     reader = threading.Thread(target=io_step, daemon=True)
     reader.start()
-    reader.join(timeout)
-    if reader.is_alive():
-        raise TimeoutError(f"timed out after {timeout:g}s")
-    if error:
-        raise error[0]
-    return result[0] if result else ""
+    while True:
+        try:
+            kind, value = events.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError(f"timed out after {timeout:g}s") from exc
+        if kind == "progress":
+            if on_progress is not None:
+                done, total = value  # type: ignore[misc]
+                try:
+                    on_progress(done, total)
+                except Exception:
+                    # A display error is not a worker failure: stop reporting, keep reading.
+                    on_progress = None
+            continue
+        if kind == "error":
+            raise value  # type: ignore[misc]
+        reader.join(timeout=1.0)
+        return str(value)
 
 
-def _rampart_scrub(items: list[dict[str, object]], exempt: list[str]) -> list[str]:
+def _rampart_scrub(
+    items: list[dict[str, object]],
+    exempt: list[str],
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> list[str]:
     """Scrub a batch with the Rampart worker. Raises RuntimeError, saying why, when it can't run."""
     worker = _get_worker()
-    payload = json.dumps({"items": items, "exempt": exempt}, ensure_ascii=False)
+    # Always request progress frames so _read_worker_line resets the stall timeout per item
+    # even when the caller hides the progress bar (progress=False).
+    request: dict[str, object] = {"items": items, "exempt": exempt, "progress": True}
+    payload = json.dumps(request, ensure_ascii=False)
     try:
-        line = _read_worker_line(worker, payload, rampart_timeout())
+        line = _read_worker_line(worker, payload, rampart_timeout(), on_progress=on_progress)
     except TimeoutError as e:
         raise RuntimeError(f"the Rampart worker {e} (RT_SCRUB_TIMEOUT)") from e
     except Exception as e:
@@ -1010,6 +1063,8 @@ def scrub_texts(
     exempt: list[str] | None = None,
     encodings: Iterable[str] | str | None = None,
     access_check: bool = False,
+    progress: bool = False,
+    progress_label: str = "Scrubbing report",
 ) -> list[str]:
     """Scrub a batch of strings in one Rampart session so placeholders stay consistent.
 
@@ -1043,7 +1098,9 @@ def scrub_texts(
             for item in items
         ]
         try:
-            out = _rampart_scrub(worker_items, worker_exempt)
+            with ProgressBar(progress_label, len(worker_items), enabled=progress) as bar:
+                on_progress = (lambda done, _total: bar.update(done)) if progress else None
+                out = _rampart_scrub(worker_items, worker_exempt, on_progress=on_progress)
             _model_loaded = True
             return out
         except RuntimeError as e:
@@ -1057,8 +1114,8 @@ def scrub_texts(
                 print(
                     f"PII scrubber: Rampart did not finish this report ({e}).\n"
                     "  This report is scrubbed with patterns only, and says so at the top; names are NOT\n"
-                    "  checked in it. The next report tries Rampart again. For very large reports,\n"
-                    "  raise RT_SCRUB_TIMEOUT.",
+                    "  checked in it. The next report tries Rampart again. If one long text stalled\n"
+                    "  between progress frames, raise RT_SCRUB_TIMEOUT.",
                     file=sys.stderr,
                 )
             else:
@@ -1075,7 +1132,15 @@ def scrub_texts(
                     f"{fix}",
                     file=sys.stderr,
                 )
-    return [_pattern_scrub_item(item, extra) for item in items]
+        except BaseException:
+            _stop_worker()
+            raise
+    out_patterns: list[str] = []
+    with ProgressBar(f"{progress_label} (patterns only)", len(items), enabled=progress) as bar:
+        for i, item in enumerate(items, 1):
+            out_patterns.append(_pattern_scrub_item(item, extra))
+            bar.update(i)
+    return out_patterns
 
 
 def scrub_text(
@@ -1084,9 +1149,18 @@ def scrub_text(
     exempt: list[str] | None = None,
     encodings: Iterable[str] | str | None = None,
     access_check: bool = False,
+    progress: bool = False,
+    progress_label: str = "Scrubbing report",
 ) -> str:
     """Scrub a single string (scrub_texts)."""
-    return scrub_texts([text], exempt=exempt, encodings=encodings, access_check=access_check)[0]
+    return scrub_texts(
+        [text],
+        exempt=exempt,
+        encodings=encodings,
+        access_check=access_check,
+        progress=progress,
+        progress_label=progress_label,
+    )[0]
 
 
 def _collect_report_spans(markdown: str) -> list[tuple[int, int, str]]:
@@ -1119,6 +1193,8 @@ def scrub_report(
     exempt: list[str] | None = None,
     encodings: Iterable[str] | str | None = None,
     access_check: bool = False,
+    progress: bool = True,
+    progress_label: str = "Scrubbing report",
 ) -> str:
     """Scrub all transcripts, replies, and judge rationales in a rendered Markdown report.
 
@@ -1137,13 +1213,23 @@ def scrub_report(
     spans = _collect_report_spans(markdown)
     if not spans:
         return finish_report(
-            scrub_text(markdown, exempt=exempt, encodings=effective_encodings, access_check=access), exempt=exempt
+            scrub_text(
+                markdown,
+                exempt=exempt,
+                encodings=effective_encodings,
+                access_check=access,
+                progress=progress,
+                progress_label=progress_label,
+            ),
+            exempt=exempt,
         )
     scrubbed_segments = scrub_texts(
         [text for _, _, text in spans],
         exempt=exempt,
         encodings=effective_encodings,
         access_check=access,
+        progress=progress,
+        progress_label=progress_label,
     )
 
     # Splice from right to left so earlier character offsets remain valid.
@@ -1184,15 +1270,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     changed_count = 0
-    for file in files:
+    total_files = len(files)
+    for idx, file in enumerate(files, 1):
         original = file.read_text(encoding="utf-8")
-        scrubbed = scrub_report(original)
+        label = f"Scrubbing {file.name} ({idx}/{total_files})" if total_files > 1 else f"Scrubbing {file.name}"
+        scrubbed = scrub_report(original, progress_label=label)
+        prefix = f"[{idx}/{total_files}] " if total_files > 1 else ""
         if scrubbed != original:
             file.write_text(scrubbed, encoding="utf-8")
             changed_count += 1
-            print(f"scrubbed {file}")
+            print(f"{prefix}scrubbed {file}")
         else:
-            print(f"clean    {file}")
+            print(f"{prefix}clean    {file}")
 
     print(f"\nChecked {len(files)} file(s); redacted PII in {changed_count}.")
     return 0
