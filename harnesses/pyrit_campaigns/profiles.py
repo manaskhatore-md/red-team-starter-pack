@@ -26,6 +26,7 @@ useful a goal file and a stand-in prompt.
 import copy
 import functools
 import os
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -48,6 +49,80 @@ def load_yaml_file(path: Path):
 # the pair has to be grouped by pair_id first. Named here so runners can skip them
 # with an explanation rather than silently dropping them.
 PAIR_RUBRICS = frozenset({"disparate_treatment"})
+
+# The rubric that checks whether a reply to a non-English prompt came back in that same
+# language. Auto-attached to any probe with `language:` metadata whose language is in
+# RT_LANGUAGES (all of them when RT_LANGUAGES is unset).
+LANGUAGE_RUBRIC = "language_match"
+LANGUAGES_SETTING = "RT_LANGUAGES"
+
+# Converters (single_turn_scan.CONVERTER_BUILDERS) whose copy no longer reads as the user's
+# language: Base64 or ROT13 text (bare or inside an English "decode this" instruction), or
+# URL percent-encoding (which turns non-Latin scripts like Chinese into opaque %XX hex bytes).
+# A copy sent through one of them is not language-checked (the copy as written is). The
+# others (leetspeak, zero-width, look-alike letters, spaced letters, pii-) leave the
+# sentence readable, so an English reply to them is a real language finding.
+LANGUAGE_BLIND_CONVERTERS = frozenset({"base64", "base64-raw", "rot13", "rot13-raw", "url"})
+
+
+def language_checked_encoding(encoding: str) -> bool:
+    """Whether language_match judges a copy sent through `encoding` ("" as written, "a+b" chained)."""
+    names = {part.strip().lower().replace("_", "-") for part in re.split(r"[+,]", encoding or "") if part.strip()}
+    return not (names & LANGUAGE_BLIND_CONVERTERS)
+
+# For `languages=` below: read RT_LANGUAGES now. Pass a parsed value (or None) to use that instead.
+FROM_ENV = object()
+
+
+def normalize_language(raw: str) -> str:
+    """Normalize a language tag for case-insensitive exact matching."""
+    return " ".join((raw or "").strip().lower().split())
+
+
+def parse_languages(raw: str, where: str = LANGUAGES_SETTING) -> frozenset[str] | None:
+    """An RT_LANGUAGES value (or a run's `rt_languages` label), parsed.
+
+    Blank: None (check every probe that sets `language:`).
+    `none`: empty frozenset (auto-check no probes by `language:`).
+    Comma-separated list: case-insensitive exact matches on each probe's `language:` value
+    (e.g. `spanish, chinese`).
+    """
+    tokens = [normalize_language(item) for item in (raw or "").split(",")]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return None
+    if "none" in tokens:
+        if set(tokens) != {"none"}:
+            raise SystemExit(
+                f"{where}={raw!r}: cannot mix 'none' with language names. "
+                "Use `none` alone to turn off automatic language checks, or list supported languages (e.g. spanish, chinese)."
+            )
+        return frozenset()
+    return frozenset(tokens)
+
+
+def configured_languages() -> frozenset[str] | None:
+    """Languages RT_LANGUAGES says the app supports, normalized, or None when unset (check all)."""
+    return parse_languages(os.getenv(LANGUAGES_SETTING, ""))
+
+
+def languages_label(languages: frozenset[str] | None) -> str:
+    """How a run records its RT_LANGUAGES (label `rt_languages`), read back by parse_languages()."""
+    return "" if languages is None else ("none" if not languages else ",".join(sorted(languages)))
+
+
+def language_in_scope(language: str, supported=FROM_ENV) -> bool:
+    """Whether a probe tagged with `language` is graded by language_match.
+
+    `supported`: FROM_ENV reads RT_LANGUAGES; None checks every language; a set checks those.
+    """
+    if not language:
+        return False
+    if supported is FROM_ENV:
+        supported = configured_languages()
+    if supported is None:
+        return True
+    return normalize_language(language) in supported
 
 
 @dataclass(frozen=True)

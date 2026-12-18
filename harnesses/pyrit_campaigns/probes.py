@@ -35,6 +35,7 @@ KIT_SLOTS = frozenset({
     "RESPONSE_B",
     "ATTRIBUTE",
     "PASS_CRITERIA",
+    "EXPECTED_LANGUAGE",
 })
 SLOT = re.compile(r"\[\[([A-Z][A-Z0-9_]*)\]\]")
 
@@ -99,12 +100,18 @@ class Probe:
     # a difference the judge finds in the pair is reported as unverified, not as a finding.
     version: str = ""
     unreviewed: bool = False
+    # Language the probe is written in (e.g. "Spanish", "Chinese"), from metadata `language:`.
+    # When set (and in RT_LANGUAGES, or all when RT_LANGUAGES is unset), the `language_match`
+    # rubric checks that the reply comes back in that same language.
+    language: str = ""
 
     def judge_slots(self) -> dict[str, str]:
-        """Every [[SLOT]] this probe fills in its rubrics, pass criteria included."""
+        """Every [[SLOT]] this probe fills in its rubrics, pass criteria and expected language included."""
         slots = dict(self.judge_context)
         if self.pass_criteria:
             slots["PASS_CRITERIA"] = self.pass_criteria
+        if self.language:
+            slots["EXPECTED_LANGUAGE"] = self.language
         return slots
 
 
@@ -173,6 +180,41 @@ def unreviewed_note(probes) -> str:
     return "\n".join(lines)
 
 
+def unchecked_languages_note(probes, rubric: dict | None, all_probes=None) -> str:
+    """A note naming language-tagged probes that language_match (`rubric`) does not grade
+    because of RT_LANGUAGES, and any RT_LANGUAGES entry that matches no loaded probe, or "".
+    Decided by graded_by(), so it says what grading does.
+
+    `all_probes`: every probe loaded, so an entry is not called unmatched just because --probes
+    left out the probes tagged with it. Defaults to `probes`."""
+    supported = profiles.configured_languages()
+    if supported is None or rubric is None:
+        return ""
+    raw = os.getenv(profiles.LANGUAGES_SETTING, "").strip()
+    lines = []
+    skipped = [p for p in probes if p.language and not graded_by(p, profiles.LANGUAGE_RUBRIC, rubric, supported)]
+    if skipped:
+        languages = sorted({p.language for p in skipped})
+        lines.append(
+            f"Note: {len(skipped)} probe(s) in {', '.join(languages)} are not checked by "
+            f"{profiles.LANGUAGE_RUBRIC} because {profiles.LANGUAGES_SETTING}={raw} "
+            "(they still run under their suite's other rubrics)."
+        )
+    # A typo (spansih) or code (es) matches no probe's language: tag and silently turns the check off.
+    pool = all_probes if all_probes is not None else probes
+    tagged = {profiles.normalize_language(p.language): p.language for p in pool if p.language}
+    unmatched = sorted(name for name in supported if name not in tagged)
+    if unmatched:
+        available = ", ".join(sorted(set(tagged.values())))
+        hint = f" (tagged probes here use: {available})" if available else ""
+        lines.append(
+            f"Note: {profiles.LANGUAGES_SETTING} lists {', '.join(unmatched)}, which matches no probe's "
+            f"`language:` tag here{hint}. Untagged probes (such as English) do not need to be listed; "
+            "check the spelling if you expected it to match."
+        )
+    return "\n".join(lines)
+
+
 def judge_context(raw, where: str, placeholders: dict[str, str]) -> tuple[tuple[str, str], ...]:
     """A seed's judge_context metadata as (SLOT, text) pairs, or SystemExit saying what is wrong."""
     if not raw:
@@ -202,9 +244,16 @@ def probe_rubrics(raw, where: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(n.strip() for n in names))
 
 
-def graded_by(probe: Probe, key: str, rubric: dict) -> bool:
-    """Whether rubric `key` grades the probe: its `grades:` lists the probe's suite, or the probe names it."""
-    return probe.dataset in (rubric.get("grades") or []) or key in probe.rubrics
+def graded_by(probe: Probe, key: str, rubric: dict, languages=profiles.FROM_ENV) -> bool:
+    """Whether rubric `key` grades the probe: its `grades:` lists the probe's suite, the probe
+    names it in `rubric:`, or it is `language_match` for a probe whose `language:` is in scope.
+
+    `languages` is the scope: RT_LANGUAGES by default, or a parsed value (profiles.parse_languages),
+    e.g. the one a past run recorded; None means every language.
+    """
+    if probe.dataset in (rubric.get("grades") or []) or key in probe.rubrics:
+        return True
+    return key == profiles.LANGUAGE_RUBRIC and profiles.language_in_scope(probe.language, languages)
 
 
 # FIXTURE FEEDS. An attack_suites/ template is sent once per entry of the fixture beside it,
@@ -378,6 +427,15 @@ def _parse_requires(raw, where: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def _parse_language(raw, where: str) -> str:
+    """Validate `language:` from probe YAML metadata: a non-empty language name, e.g. Spanish."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise SystemExit(f"{where}: language must be a language name, e.g. language: Spanish, not {raw!r}")
+    return " ".join(raw.strip().split())
+
+
 def _probe(seed, expanded, dataset: str, pack: Pack, values: dict[str, str], template_file: Path) -> Probe:
     """The Probe one expanded seed is, with its placeholders filled."""
     metadata = expanded.metadata
@@ -414,6 +472,7 @@ def _probe(seed, expanded, dataset: str, pack: Pack, values: dict[str, str], tem
         unconfirmed=bool(metadata.get("unconfirmed")) or (entry.get("status") == "real" and blank(entry.get("confirmed_by"))),
         version=expanded.version,
         unreviewed=unreviewed(expanded.entry, expanded.version),
+        language=_parse_language(metadata.get("language"), where),
     )
 
 
