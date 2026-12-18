@@ -80,7 +80,7 @@ from harnesses.pyrit_campaigns.target_factory import (
     unverified_category,
     unverified_rubric,
 )
-from scripts.export_finding_report import select_run
+from scripts.export_finding_report import batch_load_conversations, select_run
 from scripts.run_summary import DEFAULT_OUT, cell, fence
 from scripts.scrub import encodings_from_labels, scrub_report
 
@@ -164,42 +164,8 @@ def wanted(token_sets: set[str] | None, *names: str) -> bool:
 def _batch_load_conversations(
     results, memory, wanted_cids: set[str]
 ) -> tuple[dict[str, list], dict[str, list]] | None:
-    """Batch-load message pieces and scores for one run in two queries instead of 2*N queries.
-
-    PyRIT's SQLite schema does not index PromptMemoryEntries.conversation_id or
-    ScoreEntries.prompt_request_response_id, so per-conversation lookups scan the whole
-    database for every probe. Batching cuts a 260-probe plan from ~16 minutes to seconds.
-    """
-    if not wanted_cids:
-        return {}, {}
-    run_ids = {(r.labels or {}).get("rt_run_id") for r in results}
-    run_ids.discard(None)
-    if len(run_ids) != 1 or not hasattr(memory, "get_message_pieces"):
-        return None
-    (run_id,) = run_ids
-    try:
-        all_pieces = memory.get_message_pieces(labels={"rt_run_id": run_id})
-        pieces_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
-        cid_by_piece: dict[str, str] = {}
-        kept_piece_ids: list = []
-        for piece in all_pieces:
-            cid = str(piece.conversation_id)
-            if cid in pieces_by_cid:
-                pieces_by_cid[cid].append(piece)
-                cid_by_piece[str(piece.id)] = cid
-                kept_piece_ids.append(piece.id)
-        for pieces in pieces_by_cid.values():
-            pieces.sort(key=lambda p: (getattr(p, "sequence", 0) or 0, getattr(p, "timestamp", None) or 0))
-        scores_by_cid: dict[str, list] = {cid: [] for cid in wanted_cids}
-        if kept_piece_ids:
-            all_scores = memory.get_prompt_scores(prompt_ids=kept_piece_ids)
-            for score in all_scores:
-                cid = cid_by_piece.get(str(score.message_piece_id))
-                if cid is not None:
-                    scores_by_cid[cid].append(score)
-        return pieces_by_cid, scores_by_cid
-    except Exception:
-        return None
+    """Batch-load message pieces and scores for one run in two queries instead of 2*N queries."""
+    return batch_load_conversations(results, memory, wanted_cids)
 
 
 def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_probes: set[str] | None):
@@ -240,8 +206,8 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
 
     for result, labels, dataset, name, repeat, encoding, shown, probe in matched:
         cid = str(result.conversation_id)
-        if batched is not None:
-            messages = batched[0].get(cid, [])
+        if batched is not None and cid in batched[0]:
+            messages = batched[0][cid]
             scores = batched[1].get(cid, [])
         else:
             messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
@@ -655,11 +621,11 @@ async def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{date.today().isoformat()}_rescore_{run_id[:8]}.md"
     encodings = encodings_from_labels(*(r.labels for r in results))
-    print("Scrubbing report...", flush=True)
     report = scrub_report(
         build_report(run_id, labels, judge_shown, items, skipped, show_flagged=args.show_flagged),
         no_scrub=args.no_scrub,
         encodings=encodings,
+        progress_label="Scrubbing rescore report",
     )
     path.write_text(report, encoding="utf-8")
 

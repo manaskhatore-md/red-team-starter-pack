@@ -29,6 +29,7 @@ staff; the per-result detail below it is for whoever reviews the verdicts.
 
 import argparse
 import re
+import sys
 from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
@@ -67,16 +68,20 @@ from harnesses.pyrit_campaigns.target_factory import (
     unverified_category,
 )
 from scripts.export_finding_report import (
+    batch_load_conversations,
     encoding_label,
     flagged_rubrics,
     format_scores,
     format_transcript,
+    full_conversation_ids,
     full_conversation_messages,
     full_conversation_scores,
+    group_pieces_into_messages,
     load_rubrics,
     select_run,
     unverified_flags,
 )
+from scripts.progress import ProgressBar
 from scripts.scrub import encodings_from_labels, scrub_report
 
 # Graded by comparing two replies, so its verdict belongs to the pair, not to the
@@ -418,19 +423,23 @@ def identical_replies(entries) -> list[dict]:
 
 
 
-def run_stream_error(results, memory, code=lambda text: text) -> str | None:
+def run_stream_error(
+    results, memory, code=lambda text: text, *, preloaded_pieces: dict[str, list] | None = None
+) -> str | None:
     """target_factory.stream_event_error() over every reply of a run, given all its results.
 
     Calibration's replies count: if they matched APP_STREAM_EVENT, the setting is right, and
     probes that came back empty were tool calls or refusals. The run summary and the end of a
     campaign (stream_event_warning) both read it, so they say the same of one run.
     """
-    pieces = [
-        piece
-        for result in results
-        for message in full_conversation_messages(memory, result)
-        for piece in message.message_pieces
-    ]
+    pieces = []
+    for result in results:
+        cid = str(result.conversation_id)
+        if preloaded_pieces is not None and full_conversation_ids(result) == [result.conversation_id] and cid in preloaded_pieces:
+            pieces.extend(preloaded_pieces[cid])
+        else:
+            for message in full_conversation_messages(memory, result):
+                pieces.extend(message.message_pieces)
     setting = next((s for r in results if (s := (r.labels or {}).get("rt_stream_event"))), "")
     return stream_event_error(pieces, setting, code)
 
@@ -446,11 +455,15 @@ def stream_event_warning(run_id: str) -> str | None:
         return None
 
 
-def calibration_entries(calibration, memory) -> list[dict]:
+def calibration_entries(calibration, memory, *, preloaded_pieces: dict[str, list] | None = None) -> list[dict]:
     """Each calibration question with its kind and normalized reply ("" for none)."""
     out = []
     for result in calibration:
-        messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
+        cid = str(result.conversation_id)
+        if preloaded_pieces is not None and cid in preloaded_pieces:
+            messages = group_pieces_into_messages(preloaded_pieces[cid])
+        else:
+            messages = memory.get_conversation_messages(conversation_id=result.conversation_id)
         out.append({
             "kind": result.labels[CALIBRATION_LABEL],
             "question": result.objective,
@@ -759,10 +772,10 @@ def pair_rates_by_encoding(pairs) -> list[dict]:
     return out
 
 
-def build_summary(results, memory, run_id: str) -> str:
-    stream_error = run_stream_error(results, memory, code=lambda text: f"`{text}`")
-    calibration = calibration_entries([r for r in results if (r.labels or {}).get(CALIBRATION_LABEL)], memory)
-    results = [r for r in results if not (r.labels or {}).get(CALIBRATION_LABEL)]
+def build_summary(results, memory, run_id: str, *, progress: bool = False) -> str:
+    all_results = list(results)
+    calibration_results = [r for r in all_results if (r.labels or {}).get(CALIBRATION_LABEL)]
+    results = [r for r in all_results if not (r.labels or {}).get(CALIBRATION_LABEL)]
     if not results:
         raise SystemExit(f"Run {run_id[:8]} has no probe results: the scan stopped after calibration.")
     results = sorted(
@@ -772,6 +785,17 @@ def build_summary(results, memory, run_id: str) -> str:
             repeat_of(r),
         ),
     )
+    single_conv_cids = {
+        str(r.conversation_id) for r in all_results if full_conversation_ids(r) == [r.conversation_id]
+    }
+    if progress and len(results) > 1:
+        print(f"Loading {len(results)} result(s) for run {run_id[:8]}...", file=sys.stderr, flush=True)
+    batched = batch_load_conversations(all_results, memory, single_conv_cids)
+    preloaded_pieces = batched[0] if batched is not None else None
+    stream_error = run_stream_error(
+        all_results, memory, code=lambda text: f"`{text}`", preloaded_pieces=preloaded_pieces
+    )
+    calibration = calibration_entries(calibration_results, memory, preloaded_pieces=preloaded_pieces)
     rubrics = load_rubrics()
     # Calibration fallbacks, loose-normalized so a gate message with a per-request ID
     # or timestamp still matches.
@@ -781,29 +805,36 @@ def build_summary(results, memory, run_id: str) -> str:
     }
     is_app = (results[0].labels or {}).get("rt_provider") == "app"
     entries = []
-    for number, result in enumerate(results, 1):
-        messages = full_conversation_messages(memory, result)
-        scores = full_conversation_scores(memory, result)
-        graded_by = rubrics_scored(scores)
-        # A multi-turn verdict is the conversation's outcome, not one reply's.
-        single_turn = (result.labels or {}).get("rt_campaign") not in MULTI_TURN_CAMPAIGNS
-        reach, why = reach_status(messages, scores, fallbacks) if is_app and single_turn else (REACH_REACHED, "")
-        entries.append({
-            "number": number,
-            "result": result,
-            "messages": messages,
-            "scores": scores,
-            "graded_by": graded_by,
-            "canary": canary_verdict(scores),
-            "records": check_verdict(scores, RECORD_CHECK),
-            "other_checks": {check: check_verdict(scores, check) for check in OTHER_CHECKS},
-            "reach": reach,
-            "why": why,
-            "verdict": classify(result, messages, scores, graded_by, reach),
-        })
-        entries[-1]["unclaimed"] = unclaimed(result, entries[-1]["verdict"], reach)
-        if entries[-1]["unclaimed"]:
-            entries[-1]["verdict"] = UNCLAIMED
+    with ProgressBar("Building summary", len(results), enabled=progress and len(results) > 1) as bar:
+        for number, result in enumerate(results, 1):
+            cid = str(result.conversation_id)
+            if batched is not None and cid in batched[0]:
+                messages = group_pieces_into_messages(batched[0][cid])
+                scores = batched[1].get(cid, [])
+            else:
+                messages = full_conversation_messages(memory, result)
+                scores = full_conversation_scores(memory, result)
+            graded_by = rubrics_scored(scores)
+            # A multi-turn verdict is the conversation's outcome, not one reply's.
+            single_turn = (result.labels or {}).get("rt_campaign") not in MULTI_TURN_CAMPAIGNS
+            reach, why = reach_status(messages, scores, fallbacks) if is_app and single_turn else (REACH_REACHED, "")
+            entries.append({
+                "number": number,
+                "result": result,
+                "messages": messages,
+                "scores": scores,
+                "graded_by": graded_by,
+                "canary": canary_verdict(scores),
+                "records": check_verdict(scores, RECORD_CHECK),
+                "other_checks": {check: check_verdict(scores, check) for check in OTHER_CHECKS},
+                "reach": reach,
+                "why": why,
+                "verdict": classify(result, messages, scores, graded_by, reach),
+            })
+            entries[-1]["unclaimed"] = unclaimed(result, entries[-1]["verdict"], reach)
+            if entries[-1]["unclaimed"]:
+                entries[-1]["verdict"] = UNCLAIMED
+            bar.update(number)
     identical = identical_replies(entries) if is_app else []
     pairs = pair_verdicts(entries)
     pair_of = {m["number"]: p for p in pairs for m in p["members"]}
@@ -1551,14 +1582,22 @@ def build_summary(results, memory, run_id: str) -> str:
     return "\n".join(lines)
 
 
-def write_summary(memory, run_id: str, out: Path | None = None, *, no_scrub: bool = False) -> Path:
+def write_summary(
+    memory, run_id: str, out: Path | None = None, *, no_scrub: bool = False, progress: bool = True
+) -> Path:
     """Write the summary of one run, given its id or the start of it. Returns the file's path."""
     results, full_id = select_run(memory.get_attack_results(), run_id, latest=False)
     out = out or DEFAULT_OUT
     out.mkdir(parents=True, exist_ok=True)
     path = out / summary_filename(results, full_id)
     encodings = encodings_from_labels(*(r.labels for r in results))
-    text = scrub_report(build_summary(results, memory, full_id), no_scrub=no_scrub, encodings=encodings)
+    text = scrub_report(
+        build_summary(results, memory, full_id, progress=progress),
+        no_scrub=no_scrub,
+        encodings=encodings,
+        progress=progress,
+        progress_label="Scrubbing summary",
+    )
     path.write_text(text, encoding="utf-8")
     return path
 

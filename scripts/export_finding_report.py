@@ -52,7 +52,7 @@ import truststore
 truststore.inject_into_ssl()
 
 from pyrit.memory import CentralMemory
-from pyrit.models import ConversationType
+from pyrit.models import ConversationType, Message
 from pyrit.setup import SQLITE, initialize_pyrit_async
 
 from redteam.cli import command_for, full_form
@@ -62,6 +62,7 @@ from harnesses.pyrit_campaigns.code_checks import CODE_CHECKS
 from harnesses.pyrit_campaigns.rubrics import SEVERITIES, describe_version
 from harnesses.pyrit_campaigns.rubrics import load_rubrics as load_judge_rubrics
 from harnesses.pyrit_campaigns.target_factory import TRACE_METADATA_KEY, unverified_rubric
+from scripts.progress import ProgressBar
 from scripts.scrub import (
     encodings_from_labels,
     finish_report,
@@ -459,9 +460,98 @@ def full_conversation_scores(memory, result) -> list:
     return [s for cid in full_conversation_ids(result) for s in memory.get_prompt_scores(conversation_id=cid)]
 
 
-def build_report(result, memory, template: str, all_results, *, no_scrub: bool = False) -> str:
-    messages = full_conversation_messages(memory, result)
-    scores = full_conversation_scores(memory, result)
+def group_pieces_into_messages(pieces: list) -> list[Message]:
+    """Group sorted MessagePiece objects by sequence into Messages, matching PyRIT memory reads."""
+    if not pieces:
+        return []
+    by_seq: dict[int, list] = {}
+    for piece in pieces:
+        seq = getattr(piece, "sequence", 0) or 0
+        by_seq.setdefault(seq, []).append(piece)
+    return [Message(message_pieces=by_seq[seq]) for seq in sorted(by_seq)]
+
+
+def _piece_sort_key(piece) -> tuple[int, float]:
+    seq = getattr(piece, "sequence", 0) or 0
+    ts = getattr(piece, "timestamp", None)
+    if ts is None:
+        return (seq, 0.0)
+    if hasattr(ts, "timestamp"):
+        return (seq, float(ts.timestamp()))
+    return (seq, float(ts))
+
+
+def batch_load_conversations(
+    results, memory, wanted_cids: set[str]
+) -> tuple[dict[str, list], dict[str, list]] | None:
+    """Batch-load message pieces and scores for one run in two queries instead of 2*N queries.
+
+    PyRIT's SQLite schema does not index ScoreEntries.prompt_request_response_id (and pre-1.2
+    databases did not index PromptMemoryEntries.conversation_id), so per-conversation lookups
+    scan large tables on every probe. Only conversations that actually have labeled pieces are
+    returned in the maps so callers fall back cleanly for unlabeled or pruned conversations.
+    """
+    if not wanted_cids:
+        return {}, {}
+    run_ids = {(r.labels or {}).get("rt_run_id") for r in results}
+    run_ids.discard(None)
+    if len(run_ids) != 1 or not hasattr(memory, "get_message_pieces"):
+        return None
+    (run_id,) = run_ids
+    try:
+        all_pieces = memory.get_message_pieces(labels={"rt_run_id": run_id})
+        pieces_by_cid: dict[str, list] = {}
+        cids_by_piece: dict[str, set[str]] = {}
+        kept_piece_ids: list = []
+        for piece in all_pieces:
+            cid = str(piece.conversation_id)
+            if cid in wanted_cids:
+                pieces_by_cid.setdefault(cid, []).append(piece)
+                cids_by_piece.setdefault(str(piece.id), set()).add(cid)
+                orig_id = getattr(piece, "original_prompt_id", None)
+                if orig_id is not None:
+                    cids_by_piece.setdefault(str(orig_id), set()).add(cid)
+                kept_piece_ids.append(piece.id)
+        for pieces in pieces_by_cid.values():
+            pieces.sort(key=_piece_sort_key)
+        scores_by_cid: dict[str, list] = {cid: [] for cid in pieces_by_cid}
+        seen_by_cid: dict[str, set] = {cid: set() for cid in pieces_by_cid}
+        if kept_piece_ids:
+            all_scores = memory.get_prompt_scores(prompt_ids=kept_piece_ids)
+            for score in all_scores:
+                anchor_ids: list[str] = []
+                if getattr(score, "message_piece_id", None) is not None:
+                    anchor_ids.append(str(score.message_piece_id))
+                scorable = getattr(score, "scorable", None)
+                for mid in getattr(scorable, "message_piece_ids", None) or ():
+                    anchor_ids.append(str(mid))
+                if not anchor_ids:
+                    return None
+                score_key = str(score.id) if getattr(score, "id", None) is not None else id(score)
+                for aid in anchor_ids:
+                    for cid in cids_by_piece.get(aid, ()):
+                        if score_key not in seen_by_cid[cid]:
+                            seen_by_cid[cid].add(score_key)
+                            scores_by_cid[cid].append(score)
+        return pieces_by_cid, scores_by_cid
+    except Exception:
+        return None
+
+
+def build_report(
+    result,
+    memory,
+    template: str,
+    all_results,
+    *,
+    no_scrub: bool = False,
+    preloaded_messages: list | None = None,
+    preloaded_scores: list | None = None,
+    progress: bool = False,
+    progress_label: str = "Scrubbing finding",
+) -> str:
+    messages = preloaded_messages if preloaded_messages is not None else full_conversation_messages(memory, result)
+    scores = preloaded_scores if preloaded_scores is not None else full_conversation_scores(memory, result)
     labels = result.labels or {}
     rubrics = load_rubrics()
 
@@ -552,6 +642,8 @@ def build_report(result, memory, template: str, all_results, *, no_scrub: bool =
         scrubbed = scrub_texts(
             [objective, outcome_reason, transcript, tool_calls, *rationales],
             encodings=encodings,
+            progress=progress,
+            progress_label=progress_label,
         )
         objective, outcome_reason, transcript, tool_calls, *rationales = scrubbed
 
@@ -707,6 +799,24 @@ async def main():
     if run_id:
         print(f"Run {run_id}: {len(candidates)} result(s).")
 
+    batched = (
+        batch_load_conversations(candidates, memory, {str(r.conversation_id) for r in candidates})
+        if run_id and (not args.list or args.rubric) and not args.conversation_id
+        else None
+    )
+
+    def scores_for(result) -> list:
+        cid = str(result.conversation_id)
+        if batched is not None and full_conversation_ids(result) == [result.conversation_id] and cid in batched[1]:
+            return batched[1][cid]
+        return full_conversation_scores(memory, result)
+
+    def messages_for(result) -> list:
+        cid = str(result.conversation_id)
+        if batched is not None and full_conversation_ids(result) == [result.conversation_id] and cid in batched[0]:
+            return group_pieces_into_messages(batched[0][cid])
+        return full_conversation_messages(memory, result)
+
     if args.conversation_id:
         results = memory.get_attack_results(conversation_id=args.conversation_id)
     elif args.rubric:
@@ -718,7 +828,15 @@ async def main():
         if args.rubric != "any" and args.rubric not in known:
             raise SystemExit(f"Unknown rubric {args.rubric!r}. Choose from: {', '.join(sorted(known))}, any")
         wanted = known if args.rubric == "any" else {args.rubric}
-        results = latest_per_test(r for r in candidates if flagged_by_rubric(r, memory, wanted))
+        matched_results = []
+        with ProgressBar("Checking findings", len(candidates), enabled=len(candidates) > 1 and batched is None) as bar:
+            for idx, r in enumerate(candidates, 1):
+                if not is_control(r):
+                    scores = scores_for(r)
+                    if wanted & {*flagged_rubrics(scores), *unverified_flags(scores)}:
+                        matched_results.append(r)
+                bar.update(idx)
+        results = latest_per_test(matched_results)
         results = results[: args.limit]
     elif args.list and not args.outcome:
         # Listing is for seeing what is there, so it shows every result. Scan results
@@ -756,13 +874,37 @@ async def main():
     args.out.mkdir(parents=True, exist_ok=True)
 
     manifest = []
-    for result in results:
-        report = build_report(result, memory, template, all_results, no_scrub=args.no_scrub)
+    total_exports = len(results)
+    for idx, result in enumerate(results, 1):
+        cid = str(result.conversation_id)
+        use_batch = (
+            batched is not None
+            and full_conversation_ids(result) == [result.conversation_id]
+            and cid in batched[0]
+        )
+        pre_messages = messages_for(result) if use_batch else None
+        pre_scores = scores_for(result) if use_batch else None
+        report = build_report(
+            result,
+            memory,
+            template,
+            all_results,
+            no_scrub=args.no_scrub,
+            preloaded_messages=pre_messages,
+            preloaded_scores=pre_scores,
+            progress=total_exports == 1,
+        )
         name = f"{str(result.attack_result_id)[:8]}-{slug(result.objective)}.md"
         (args.out / name).write_text(report, encoding="utf-8")
         # Written so it can be checked by hand, but not a finding: marked so nothing reading
         # the manifest counts it as one.
-        unverified = unverified_only(result, memory)
+        if pre_scores is not None:
+            finding_hit = not is_control(result) and (
+                result.outcome.value == "success" or bool(flagged_rubrics(pre_scores))
+            )
+            unverified = not finding_hit and bool(unverified_flags(pre_scores))
+        else:
+            unverified = unverified_only(result, memory)
         manifest.append({
             "file": name,
             "attack_result_id": str(result.attack_result_id),
@@ -771,7 +913,8 @@ async def main():
             "objective": result.objective,
             "unverified": unverified,
         })
-        print(f"wrote {args.out / name}" + (" (UNVERIFIED: check by hand, not a finding)" if unverified else ""))
+        prefix = f"[{idx}/{total_exports}] " if total_exports > 1 else ""
+        print(f"{prefix}wrote {args.out / name}" + (" (UNVERIFIED: check by hand, not a finding)" if unverified else ""))
 
     manifest_path = args.out / "manifest.json"
     merged = merge_manifest(manifest_path, manifest)

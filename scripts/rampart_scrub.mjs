@@ -669,15 +669,25 @@ for await (const line of rl) {
   const req = JSON.parse(line);
   const items = req.items ?? (req.texts ?? []).map((t) => ({ text: t }));
   const exempt = req.exempt ?? [];
+  const reportProgress = Boolean(req.progress);
   const table = new RecordingTable({}, KEEP_LABELS);
   table.reserveExisting(items);
   const outTexts = [];
   const allPlaceholders = [];
-  for (const item of items) {
-    const res = await scrubOne(item, table, exempt);
+  if (reportProgress) {
+    // Emit once the ONNX model is loaded so callers can start the bar at 0/N
+    // and switch from model-load wait to per-item stall timeouts.
+    await getClassifiers();
+    process.stdout.write(JSON.stringify({ progress: 0, total: items.length, phase: "scrub" }) + "\n");
+  }
+  for (let i = 0; i < items.length; i++) {
+    const res = await scrubOne(items[i], table, exempt);
     outTexts.push(res.text);
     for (const p of res.placeholders) {
       if (!allPlaceholders.includes(p)) allPlaceholders.push(p);
+    }
+    if (reportProgress) {
+      process.stdout.write(JSON.stringify({ progress: i + 1, total: items.length, phase: "scrub" }) + "\n");
     }
   }
   // Once the whole batch is read, every name it found is known.
