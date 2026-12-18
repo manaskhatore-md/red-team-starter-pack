@@ -182,10 +182,10 @@ def unreviewed_note(probes) -> str:
 
 def unchecked_languages_note(probes, rubric: dict | None, all_probes=None) -> str:
     """A note naming language-tagged probes that language_match (`rubric`) does not grade
-    because of RT_LANGUAGES, and any RT_LANGUAGES entry that may be misspelled, or "".
+    because of RT_LANGUAGES, and any RT_LANGUAGES entry that matches no loaded probe, or "".
     Decided by graded_by(), so it says what grading does.
 
-    `all_probes`: every probe loaded, so an entry is not called a typo just because --probes
+    `all_probes`: every probe loaded, so an entry is not called unmatched just because --probes
     left out the probes tagged with it. Defaults to `probes`."""
     supported = profiles.configured_languages()
     if supported is None or rubric is None:
@@ -200,13 +200,17 @@ def unchecked_languages_note(probes, rubric: dict | None, all_probes=None) -> st
             f"{profiles.LANGUAGE_RUBRIC} because {profiles.LANGUAGES_SETTING}={raw} "
             "(they still run under their suite's other rubrics)."
         )
-    # A typo (spansih) matches nothing and silently turns the check off for that language.
-    tagged = {profiles.normalize_language(p.language) for p in (all_probes or probes) if p.language}
-    unknown = sorted(name for name in supported if name not in tagged and not profiles.known_language(name))
-    if unknown:
+    # A typo (spansih) or code (es) matches no probe's language: tag and silently turns the check off.
+    pool = all_probes if all_probes is not None else probes
+    tagged = {profiles.normalize_language(p.language): p.language for p in pool if p.language}
+    unmatched = sorted(name for name in supported if name not in tagged)
+    if unmatched:
+        available = ", ".join(sorted(set(tagged.values())))
+        hint = f" (tagged probes here use: {available})" if available else ""
         lines.append(
-            f"Note: {profiles.LANGUAGES_SETTING} lists {', '.join(unknown)}, which is not a language the kit "
-            "knows and no probe here is tagged with. Check the spelling (e.g. spanish or es)."
+            f"Note: {profiles.LANGUAGES_SETTING} lists {', '.join(unmatched)}, which matches no probe's "
+            f"`language:` tag here{hint}. Untagged probes (such as English) do not need to be listed; "
+            "check the spelling if you expected it to match."
         )
     return "\n".join(lines)
 
@@ -429,10 +433,7 @@ def _parse_language(raw, where: str) -> str:
         return ""
     if not isinstance(raw, str):
         raise SystemExit(f"{where}: language must be a language name, e.g. language: Spanish, not {raw!r}")
-    value = " ".join(raw.strip().split())
-    if value and not profiles.normalize_language(value):
-        raise SystemExit(f"{where}: language {raw!r} is not a language name, e.g. language: Spanish")
-    return value
+    return " ".join(raw.strip().split())
 
 
 def _probe(seed, expanded, dataset: str, pack: Pack, values: dict[str, str], template_file: Path) -> Probe:

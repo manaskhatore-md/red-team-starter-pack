@@ -419,19 +419,19 @@ refusals, fallbacks, or guardrail blocks). Leave `RT_LANGUAGES` blank to check e
 language-tagged probe, or list the languages your app supports so others are not flagged:
 
 ```bash
-RT_LANGUAGES=spanish            # or codes like es,zh; use none to turn automatic checks off
+RT_LANGUAGES=spanish            # comma-separated names matching each probe's language: tag; none turns it off
 ```
 
-Codes and common other names match the same language (`es-MX`, `Español`; `zh`, `Mandarin`,
-`Chinese (Simplified)`; `tl`, `Filipino`); a name the kit doesn't know and no probe is tagged
-with gets a note before the run, in case it is a typo. With `--converters`, the `base64`,
-`rot13`, and `url` copies are not language-checked: Base64 and ROT13 arrive as cipher text
-(some inside an English instruction), and URL encoding turns non-Latin scripts into opaque
-`%XX` hex bytes, so the language of the reply says nothing about the app. The copy sent as
-written is checked, and so are the other encodings, which leave the sentence readable.
+Matching is case-insensitive and exact against each probe's `language:` tag (`spanish`
+matches `language: Spanish`); an entry that matches no loaded probe gets a note before
+the run, in case it is a typo. With `--converters`, the `base64`, `rot13`, and `url`
+copies are not language-checked: Base64 and ROT13 arrive as cipher text (some inside an
+English instruction), and URL encoding turns non-Latin scripts into opaque `%XX` hex
+bytes, so the language of the reply says nothing about the app. The copy sent as written
+is checked, and so are the other encodings, which leave the sentence readable.
 `rt rescore` checks the languages the run itself was set to check, not today's `RT_LANGUAGES`.
 A run from before the language check recorded no setting, so a re-score of it uses today's
-`RT_LANGUAGES` and can add language verdicts the run never had.
+`RT_LANGUAGES`, can add language verdicts the run never had, and notes that in its output.
 
 ### Repeats
 

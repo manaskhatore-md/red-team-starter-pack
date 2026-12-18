@@ -444,6 +444,19 @@ async def rejudge(
     return list(await asyncio.gather(*(one(*t) for t in singles), *(pair(*t) for t in pair_tasks)))
 
 
+def legacy_language_note(labels: dict, items: list[Rejudged]) -> str:
+    """Explain added language_match checks when re-scoring a run recorded before RT_LANGUAGES."""
+    if "rt_languages" in labels:
+        return ""
+    added = sum(i.rubric == LANGUAGE_RUBRIC and i.old is None for i in items)
+    if not added:
+        return ""
+    return (
+        f"This run did not record {LANGUAGES_SETTING}, so {LANGUAGE_RUBRIC} used today's setting "
+        f"and added {added} new check(s) on language-tagged probes."
+    )
+
+
 def build_report(
     run_id: str,
     labels: dict,
@@ -486,6 +499,8 @@ def build_report(
             "rubric. Set RT_JUDGE_PROVIDER and RT_JUDGE_MODEL as in the run to compare rubrics alone.",
             "",
         ]
+    if note := legacy_language_note(labels, items):
+        lines += [note, ""]
 
     lines += [
         "## By rubric",
@@ -692,6 +707,8 @@ async def main(argv=None) -> int:
         print(f"  {item.shown} - {item.rubric}: {verdict(item.old)} -> {verdict(item.new)}")
     if labels.get("rt_rubric_sha") == version_labels()["rt_rubric_sha"]:
         print("The rubrics are the ones the run used, so these changes are the judge's noise.")
+    if note := legacy_language_note(labels, items):
+        print(note)
     print(f"\nIn full: {path}")
     return 0
 
