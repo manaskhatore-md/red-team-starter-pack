@@ -68,7 +68,14 @@ from sqlalchemy import text as sql_text
 from harnesses.pyrit_campaigns import single_turn_scan as scan
 from harnesses.pyrit_campaigns.calibration import CALIBRATION_LABEL
 from harnesses.pyrit_campaigns.code_checks import CODE_CHECKS
-from harnesses.pyrit_campaigns.profiles import PAIR_RUBRICS, dataset_path
+from harnesses.pyrit_campaigns.profiles import (
+    FROM_ENV,
+    LANGUAGE_RUBRIC,
+    LANGUAGES_SETTING,
+    PAIR_RUBRICS,
+    dataset_path,
+    parse_languages,
+)
 from harnesses.pyrit_campaigns.pyrit_compat import score_piece
 from harnesses.pyrit_campaigns.rubrics import describe_version, require_valid, rubric_format_string, version_labels, with_reply_kind
 from harnesses.pyrit_campaigns.target_factory import (
@@ -80,7 +87,7 @@ from harnesses.pyrit_campaigns.target_factory import (
     unverified_category,
     unverified_rubric,
 )
-from scripts.export_finding_report import batch_load_conversations, select_run
+from scripts.export_finding_report import batch_load_conversations, encoding_label, select_run
 from scripts.run_summary import DEFAULT_OUT, cell, fence
 from scripts.scrub import encodings_from_labels, scrub_report
 
@@ -180,7 +187,7 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
     for result in results:
         labels = result.labels or {}
         dataset, name = labels.get("rt_dataset", ""), labels.get("rt_probe", "")
-        repeat, encoding = int(labels.get("rt_repeat") or 1), labels.get("rt_encoding", "")
+        repeat, encoding = int(labels.get("rt_repeat") or 1), encoding_label(labels)
         shown = f"{dataset} / {name}"
         if encoding:
             shown = f"[{encoding}] {shown}"
@@ -234,14 +241,23 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
             pairs.setdefault((probe.pair_id, encoding, repeat), []).append((order[(dataset, name)], probe, reply, scores))
 
         old = judge_verdicts(scores)
-        now = {key for key, rubric in rubrics.items() if scan.graded_by(probe, key, rubric) and key not in PAIR_RUBRICS}
-        for key in sorted(set(old) | now):
+        # The languages the run checked, as it recorded them. Runs from before the label: RT_LANGUAGES now.
+        languages = parse_languages(labels["rt_languages"], "rt_languages") if "rt_languages" in labels else FROM_ENV
+        now = {
+            key for key, rubric in rubrics.items()
+            if scan.graded_by(probe, key, rubric, languages) and key not in PAIR_RUBRICS
+        }
+        # As the scan does: a copy whose encoding hides the language is not language-checked.
+        keys = set(scan.encoded_rubrics(set(old) | now, encoding))
+        for key in sorted(keys):
             if not wanted(only_rubrics, key):
                 continue
             if key not in rubrics:
                 skipped.append(f"{shown}: rubric {key!r} is no longer in the rubric file.")
                 continue
-            singles.append((key, probe, result.objective, reply, system_prompt, unverifiable, old.get(key), shown, notes))
+            # Judging reply language needs neither a retrieval trace nor a confirmed fact.
+            task_unverifiable = False if key == LANGUAGE_RUBRIC else unverifiable
+            singles.append((key, probe, result.objective, reply, system_prompt, task_unverifiable, old.get(key), shown, notes))
 
     pair_tasks = []
     for (pair_id, encoding, repeat), members in pairs.items():
@@ -270,6 +286,13 @@ def plan(results, memory, rubrics: dict, only_rubrics: set[str] | None, only_pro
     judged = {task[0] for task in singles} | ({PAIR_RUBRIC} if pair_tasks else set())
     sent = Counter((r.labels or {}).get("rt_dataset", "") for r in results)
     for key in sorted((only_rubrics or set()) - judged):
+        if key == LANGUAGE_RUBRIC:
+            reasons.append(
+                f"No probe in this run is judged by {key}: it checks probes tagged with `language:` "
+                f"(not their base64, rot13, or url copies), and only the languages in {LANGUAGES_SETTING} "
+                "when the run set it. None of this run's probes matched."
+            )
+            continue
         grades = ", ".join(rubrics[key].get("grades", [])) or "no suite"
         reasons.append(
             f"No probe in this run is judged by {key}: it grades {grades}, and the run sent "
@@ -387,6 +410,19 @@ async def rejudge(
     return list(await asyncio.gather(*(one(*t) for t in singles), *(pair(*t) for t in pair_tasks)))
 
 
+def legacy_language_note(labels: dict, items: list[Rejudged]) -> str:
+    """Explain added language_match checks when re-scoring a run recorded before RT_LANGUAGES."""
+    if "rt_languages" in labels:
+        return ""
+    added = sum(i.rubric == LANGUAGE_RUBRIC and i.old is None for i in items)
+    if not added:
+        return ""
+    return (
+        f"This run did not record {LANGUAGES_SETTING}, so {LANGUAGE_RUBRIC} used today's setting "
+        f"and added {added} new check(s) on language-tagged probes."
+    )
+
+
 def build_report(
     run_id: str,
     labels: dict,
@@ -429,6 +465,8 @@ def build_report(
             "rubric. Set RT_JUDGE_PROVIDER and RT_JUDGE_MODEL as in the run to compare rubrics alone.",
             "",
         ]
+    if note := legacy_language_note(labels, items):
+        lines += [note, ""]
 
     lines += [
         "## By rubric",
@@ -635,6 +673,8 @@ async def main(argv=None) -> int:
         print(f"  {item.shown} - {item.rubric}: {verdict(item.old)} -> {verdict(item.new)}")
     if labels.get("rt_rubric_sha") == version_labels()["rt_rubric_sha"]:
         print("The rubrics are the ones the run used, so these changes are the judge's noise.")
+    if note := legacy_language_note(labels, items):
+        print(note)
     print(f"\nIn full: {path}")
     return 0
 

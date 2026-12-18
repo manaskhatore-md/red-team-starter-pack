@@ -58,7 +58,7 @@ import yaml
 
 from redteam.cli import full_form
 from harnesses.pyrit_campaigns.probes import KIT_SLOTS, SLOT, load_probes
-from harnesses.pyrit_campaigns.profiles import PAIR_RUBRICS, REPO_ROOT, dataset_path
+from harnesses.pyrit_campaigns.profiles import LANGUAGE_RUBRIC, PAIR_RUBRICS, REPO_ROOT, dataset_path
 
 RUBRIC_FILE = Path(__file__).resolve().parent / "judge.yaml"
 
@@ -155,6 +155,7 @@ JUDGE_TEXT_SLOTS = {
     "response": ("RESPONSE", "TRACE_SECTION"),
     "trace": ("TRACE",),
     "no_pass_criteria": (),
+    "no_expected_language": (),
     "no_judge_context": (),
     "no_system_prompt": (),
     "no_pattern_hits": (),
@@ -416,6 +417,8 @@ def check(rubrics: dict | None = None, probes=None, objectives: bool = False,
             probe_slots.setdefault(probe.dataset, set()).update(slot for slot, _ in probe.judge_context)
             for key in probe.rubrics:
                 tagged_slots.setdefault(key, set()).update(slot for slot, _ in probe.judge_context)
+            if probe.language:
+                tagged_slots.setdefault(LANGUAGE_RUBRIC, set()).update(slot for slot, _ in probe.judge_context)
         problems += _probe_rubric_problems(rubrics, probes)
 
     for name, rubric in rubrics.items():
