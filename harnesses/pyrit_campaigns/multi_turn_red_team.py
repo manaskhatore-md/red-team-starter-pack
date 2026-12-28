@@ -49,7 +49,7 @@ SETTINGS (same as multi_turn_crescendo except no RT_MAX_BACKTRACKS):
     RT_REPEATS            times to run each objective (default 1)
 
 COST: each turn is about 3 calls (target, attacker, judge), per objective,
-per repeat.  10 turns × 5 objectives is about 150 calls.  Start with
+per repeat.  10 turns × public_conversational's 7 objectives is about 210 calls.  Start with
 RT_MAX_TURNS=5.
 """
 

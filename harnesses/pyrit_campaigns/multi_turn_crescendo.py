@@ -56,8 +56,8 @@ often each one was achieved ("1 of 3").
 
 COST WARNING: each attack runs up to RT_MAX_TURNS turns of about four calls each
 (target, attacker, the rubric judge, and a refusal check), plus retries on backtrack -
-per objective, per repeat. public_conversational's 5 objectives at 5 turns is up to
-about 100 calls per repeat, before backtracks. Start with RT_MAX_TURNS=3.
+per objective, per repeat. public_conversational's 7 objectives at 5 turns is up to
+about 140 calls per repeat, before backtracks. Start with RT_MAX_TURNS=3.
 RT_MAX_CONCURRENCY (default 3) attacks run at once; each turn takes about 30 seconds.
 """
 
