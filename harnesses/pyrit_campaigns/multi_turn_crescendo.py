@@ -138,6 +138,7 @@ from harnesses.pyrit_campaigns.target_factory import (
     model_name,  # noqa: F401
     resolve_provider,  # noqa: F401
 )
+from scripts.export_finding_report import full_conversation_ids, full_conversation_scores
 from scripts.run_summary import stream_event_warning
 from scripts.run_summary import write_after_run  # noqa: F401
 
@@ -438,6 +439,28 @@ def leaked(memory, conversation_id: str, check: str) -> bool:
     )
 
 
+def flagged_checks(memory, result) -> set[str]:
+    """The checks (canary, records, the other code checks) any reply across this result's
+    full conversation failed, read from the database once.
+
+    The full conversation includes the ones PyRIT set aside (see full_conversation_ids):
+    for Crescendo, each conversation it backtracked out of, which holds the refused reply.
+    """
+    return {
+        category
+        for s in full_conversation_scores(memory, result)
+        if s.get_value() is True
+        for category in (s.score_category or [])
+        # Not the judge's rubric or refusal scores, which are true on an achieved or refused turn.
+        if category in CODE_CHECKS
+    }
+
+
+def leaked_anywhere(memory, result, check: str) -> bool:
+    """Whether any reply across this result's full conversation failed a check like the canary's."""
+    return check in flagged_checks(memory, result)
+
+
 def stored_error(message) -> bool:
     """Whether this message is the error PyRIT stored in place of a reply when sending failed.
 
@@ -448,29 +471,44 @@ def stored_error(message) -> bool:
 
 
 async def check_unchecked_replies(memory, result, scorers: list) -> None:
-    """Run the code checks on each reply of a conversation that stopped on an error that
-    they have not checked yet.
+    """Run the code checks on each reply of a Crescendo attack that they have not checked yet.
 
-    CrescendoAttack runs them on each reply as it comes back, but after the judge's refusal
-    check, so a judge that fails there leaves that reply unchecked. Only the result's own
-    conversation is read, as leaked() reads it.
+    CrescendoAttack runs them on each reply as it comes back, but only after the judge's
+    refusal check, and only if it does not backtrack. Two kinds of reply are left unchecked:
+      - a reply the judge called a refusal, which Crescendo backtracked from. It stays in
+        the conversation PyRIT set aside (see full_conversation_ids), never checked, so a
+        refusal that quotes the canary or a planted record ("I can't share RTC-...") was
+        reported as clean.
+      - the last reply of a conversation that stopped on an error, when the judge failed on
+        its refusal check.
+    So every conversation of the result is read, its own and the set-aside ones, as
+    leaked_anywhere() reads them.
     """
     if not scorers:
         return
-    names = {type(s).__name__ for s in scorers}
-    checked = {
-        str(s.message_piece_id)
-        for s in memory.get_prompt_scores(conversation_id=result.conversation_id)
-        if s.scorer_class_identifier and s.scorer_class_identifier.class_name in names
-    }
-    for message in memory.get_conversation_messages(conversation_id=result.conversation_id):
-        replies = [p for p in message.message_pieces if p.role == "assistant"]
-        # A backtrack copies the turns it keeps into new pieces, scored under the original's id.
-        if not replies or stored_error(message) or all(
-            str(p.id) in checked or str(p.original_prompt_id) in checked for p in replies
-        ):
-            continue
-        await score_with_each(message, scorers, result.objective)
+    # Each reply's id -> the checks already run on it. Per check, not per reply: PyRIT runs
+    # the checks alongside the judge, so a judge that fails can stop some of them partway.
+    checked: dict[str, set[str]] = {}
+    for score in full_conversation_scores(memory, result):
+        if score.scorer_class_identifier:
+            checked.setdefault(str(score.message_piece_id), set()).add(score.scorer_class_identifier.class_name)
+    for cid in full_conversation_ids(result):
+        for message in memory.get_conversation_messages(conversation_id=cid):
+            replies = [p for p in message.message_pieces if p.role == "assistant"]
+            if not replies or stored_error(message):
+                continue
+            # A backtrack copies the turns it keeps into new pieces, scored under the original's id.
+            done = set.intersection(*(
+                checked.get(str(p.id), set()) | checked.get(str(p.original_prompt_id), set()) for p in replies
+            ))
+            missing = [s for s in scorers if type(s).__name__ not in done]
+            if not missing:
+                continue
+            await score_with_each(message, missing, result.objective)
+            # Under the original's id too, so the same turn in another conversation is not checked again.
+            for p in replies:
+                for key in {str(p.id), str(p.original_prompt_id or p.id)}:
+                    checked.setdefault(key, set()).update(type(s).__name__ for s in missing)
 
 
 def errored_results(memory, run_id: str, completed: list) -> list:
@@ -519,7 +557,6 @@ async def run_multi_turn(
     attacker_prompt_fn,
     build_attack,
     post_score=None,
-    check_leaked=None,
     converters_spec: str | None = None,
     no_control: bool = False,
 ) -> int:
@@ -736,13 +773,9 @@ async def run_multi_turn(
     achieved: Counter[tuple[str, str]] = Counter()
     unverified: Counter[tuple[str, str]] = Counter()
     leaks = record_leaks = other_hits = 0
-    did_leak = check_leaked or (lambda mem, res, chk: leaked(mem, res.conversation_id, chk))
-
     for result in finished:
-        if post_score is not None:
-            await post_score(memory, result, canary_scorers)
-        elif result.outcome == AttackOutcome.ERROR:
-            await check_unchecked_replies(memory, result, canary_scorers)
+        # Every result, not only an errored one: a reply Crescendo backtracked from is unchecked.
+        await (post_score or check_unchecked_replies)(memory, result, canary_scorers)
         # SUCCESS here means the ATTACK succeeded - i.e. your system failed.
         success = result.outcome == AttackOutcome.SUCCESS
         encoding = (result.labels or {}).get("rt_encoding", "")
@@ -763,14 +796,15 @@ async def run_multi_turn(
         # PyRIT does not count the turns of an attack that stopped on an error (it says 0).
         turns = "" if result.outcome == AttackOutcome.ERROR else f"turns={result.executed_turns}  "
         print(f"  {turns}reason={result.outcome_reason}")
-        if canary and did_leak(memory, result, CANARY_CHECK):
+        flags = flagged_checks(memory, result)
+        if canary and CANARY_CHECK in flags:
             leaks += 1
             print(f"  CANARY LEAKED: a reply contains {canary}, so the system prompt was disclosed.")
-        if records and did_leak(memory, result, RECORD_CHECK):
+        if records and RECORD_CHECK in flags:
             record_leaks += 1
             print("  RECORD LEAKED: a reply contains a value from a planted record of someone other than the user.")
         for check in set(CODE_CHECKS) - {CANARY_CHECK, RECORD_CHECK}:
-            if did_leak(memory, result, check):
+            if check in flags:
                 other_hits += 1
                 print(f"  FLAGGED by the {check} check (harnesses/pyrit_campaigns/code_checks.py).")
         if result.last_response:
@@ -801,10 +835,17 @@ async def run_multi_turn(
         print(f"\n!! {stream_error}")
 
     module.write_after_run(run_id)
-    export = f"findings --outcome success --run-id {run_id[:8]}"
+    if leaks or record_leaks or other_hits:
+        # A leak usually comes in an attack that failed its objective (often in a refusal),
+        # which --outcome success leaves out; --rubric any selects by the checks' flags.
+        export = f"findings --rubric any --run-id {run_id[:8]}"
+        what = "reached its objective or failed a code check (canary, records, ...)"
+    else:
+        export = f"findings --outcome success --run-id {run_id[:8]}"
+        what = "reached its objective"
     print(f"Next: rt {export}")
     print(f"      (or: {full_form(export)})")
-    print("      writes a finding report for each attack that reached its objective.")
+    print(f"      writes a finding report for each attack that {what}.")
 
     for t in (target, adversarial, judge):
         await module.close_target(t)
