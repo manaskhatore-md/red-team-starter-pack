@@ -300,7 +300,12 @@ class ConversationRubricScorer(TextTrueFalseScorer):
         if objective not in self._rubrics:
             raise ValueError(f"No rubric for Crescendo objective {objective!r}.")
         category, prompt = self._rubrics[objective]
-        messages = CentralMemory.get_memory_instance().get_conversation_messages(
+        # The async read: PyRIT 1.2 runs this scorer alongside the code checks, and their async
+        # reads and score writes hold a session. On an in-memory database (the offline tests;
+        # sqlite_memory.py locks only ":memory:"), a synchronous read during one raised "A
+        # synchronous memory session cannot overlap an async session" and the attack stopped
+        # as an error, at random (about 1 run in 3). A run's database file has no such lock.
+        messages = await CentralMemory.get_memory_instance().get_conversation_messages_async(
             conversation_id=message_piece.conversation_id
         )
         probe = conversation_probe(objective, conversation_before(messages, message_piece))
