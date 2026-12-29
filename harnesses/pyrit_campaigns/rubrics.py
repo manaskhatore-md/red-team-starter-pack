@@ -57,6 +57,7 @@ from pathlib import Path
 import yaml
 
 from redteam.cli import full_form
+from redteam.console import configure_console_encoding
 from harnesses.pyrit_campaigns.probes import KIT_SLOTS, SLOT, load_probes
 from harnesses.pyrit_campaigns.profiles import LANGUAGE_RUBRIC, PAIR_RUBRICS, REPO_ROOT, dataset_path
 
@@ -558,6 +559,7 @@ def describe_version(labels: dict) -> str:
 # --- command line ----------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Check the judge's rubrics before a run.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="check the rubric file; exits 1 if it has errors")

@@ -745,16 +745,6 @@ def conversion_note(
     )
 
 
-def _console_safe(text: str) -> str:
-    """Make text safe to print on consoles whose encoding cannot represent all Unicode codepoints."""
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-        return text
-    except UnicodeEncodeError:
-        return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
-
-
 def rubrics_for(probes: list[Probe], languages=FROM_ENV) -> tuple[str, ...]:
     """The rubrics that grade these probes: every rubric whose `grades` names one of their
     datasets, or that one of them names in its `rubric:` metadata, plus language_match when
@@ -1415,9 +1405,9 @@ def judged_prompt_for(profile: Profile) -> str | None:
 def _print_judge_prompt(title: str, system: str, message: str) -> None:
     print(f"\n{'=' * 78}\n{title}\n{'=' * 78}")
     print("--- the judge's instructions (system prompt) ---")
-    print(_console_safe(system))
+    print(system)
     print("--- the judge's message ---")
-    print(_console_safe(message))
+    print(message)
 
 
 def show_judge_prompt(profile: Profile, name: str) -> int:
@@ -1531,9 +1521,7 @@ def list_probes(
         print(f"\n[{num}] {probe.dataset} / {probe.name}  [{grading}]{pair_info}{pack_info}{requires_info}{language_info}")
         if probe.fixture:
             print(f"    template {probe.template!r}, filled from {probe.fixture}")
-        # Through _console_safe: a Chinese or Korean probe cannot be printed to a console, or to a
-        # file or pipe on Windows, whose encoding has no such characters.
-        print(_console_safe("    " + probe.prompt.strip().replace("\n", "\n    ")))
+        print("    " + probe.prompt.strip().replace("\n", "\n    "))
         if probe in converted:
             for enc_name, enc_chain in converter_passes:
                 if _key(probe) not in {_key(p) for p in by_pass[enc_name]}:
@@ -1545,7 +1533,7 @@ def list_probes(
                         f"and only {LANGUAGE_RUBRIC} grades this probe)"
                     )
                     continue
-                encoded = _console_safe(convert_text(probe.prompt, enc_chain).strip())
+                encoded = convert_text(probe.prompt, enc_chain).strip()
                 print(f"    converted ({enc_name}): " + encoded.replace("\n", "\n        "))
         for slot, text in probe.judge_context:
             print(f"    judge is shown [[{slot}]]: " + text.replace("\n", "\n        "))
@@ -1918,7 +1906,7 @@ async def main(
 
         print(f"--- [{result.conversation_id}]")
         print(f"    probe: {probe[:100]}")
-        print(_console_safe(f"    reply: {(response.converted_value or '')[:200]}"))
+        print(f"    reply: {(response.converted_value or '')[:200]}")
 
     if compare:
         print("\nComparing matched pairs...")

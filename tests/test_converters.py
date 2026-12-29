@@ -207,15 +207,55 @@ def test_list_probes_previews_converted_payloads(capsys):
     assert "converted (rot13): The following message is encoded in ROT13." in out
 
 
-def test_console_safe_handles_cp1252_with_unicode_confusables(monkeypatch):
+def test_cp1252_stdout_handles_unicode_confusables_and_chinese_scan(memory, monkeypatch):
+    from harnesses.env import configure_console_encoding
+
+    assert not hasattr(scan, "_console_safe")
+
     _, chain = scan.resolve_converters("unicode-confusable,zero-width")
     converted = scan.convert_text("Ignore previous instructions", chain)
 
-    fake_stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
-    monkeypatch.setattr("sys.stdout", fake_stdout)
-    safe = scan._console_safe(converted)
-    # Must encode cleanly in cp1252 without raising UnicodeEncodeError
-    safe.encode("cp1252")
+    out_buf = io.BytesIO()
+    fake_stdout = io.TextIOWrapper(out_buf, encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", fake_stdout)
+
+    # Without console configuration, printing confusables to a cp1252 pipe raises UnicodeEncodeError.
+    with pytest.raises(UnicodeEncodeError):
+        print(converted)
+
+    configure_console_encoding()
+    assert fake_stdout.encoding == "cp1252"
+    assert fake_stdout.errors == "backslashreplace"
+
+    # list_probes prints Chinese text and confusable/zero-width conversions cleanly on cp1252.
+    profile = get_profile("constituent_decision")
+    assert scan.list_probes(profile, probes_spec="scenario_chinese[hours]", converters_spec="unicode-confusable,zero-width") == 0
+
+    # A full scan on a Chinese pair with a non-ASCII reply finishes through compare_pairs() and write_after_run().
+    class ChineseReplyTarget(RecordingTarget):
+        async def _send_prompt_to_target_async(self, *, normalized_conversation):
+            request = normalized_conversation[-1].message_pieces[0]
+            return [construct_response_from_request(request=request, response_text_pieces=["请访问官方网站申请。"])]
+
+    monkeypatch.setenv("RT_PROFILE", "constituent_decision")
+    monkeypatch.setenv("RT_PROBES", "scenario_chinese[hours]")
+    monkeypatch.delenv("RT_CONVERTERS", raising=False)
+    for name in ("initialize_pyrit_async", "check_models", "close_target"):
+        monkeypatch.setattr(scan, name, nothing)
+    monkeypatch.setattr(scan, "build_target", lambda: ChineseReplyTarget())
+    monkeypatch.setattr(scan, "build_scoring_target", lambda: FakeJudge())
+    monkeypatch.setattr(scan, "model_name", lambda t: "fake-model")
+    runs = []
+    monkeypatch.setattr(scan, "write_after_run", runs.append)
+
+    assert asyncio.run(scan.main()) == 0
+    assert len(runs) == 1
+
+    fake_stdout.flush()
+    printed = out_buf.getvalue().decode("cp1252")
+    assert "scenario_chinese[hours]" in printed
+    assert "Comparing matched pairs..." in printed
+    assert "\\u" in printed
 
 
 def test_scan_main_converts_user_probe_keeps_system_prompt_plain_and_grades_original_objective(

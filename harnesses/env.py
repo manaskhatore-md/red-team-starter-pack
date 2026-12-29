@@ -4,6 +4,10 @@ Every entry point calls load_settings() first, before anything reads a setting. 
 already in the environment always wins over the file: load_dotenv() never replaces one,
 which is also what lets rt's --provider and a CI job's env: block beat .env.
 
+load_settings() also configures stdout and stderr via configure_console_encoding() so
+piped runs on narrow encodings (such as Windows cp1252) escape unencodable characters
+instead of crashing with UnicodeEncodeError.
+
 RT_ENV_FILE picks the file, and is itself only ever read from the environment:
 
     unset            .env in the repo root if there is one, else environment variables
@@ -18,6 +22,8 @@ import sys
 from pathlib import Path
 
 import dotenv
+
+from redteam.console import configure_console_encoding
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"
@@ -34,6 +40,8 @@ def load_settings() -> str:
     global _loaded
     if _loaded is not None:
         return _loaded
+
+    configure_console_encoding()
 
     choice = os.getenv("RT_ENV_FILE", "").strip()
     if choice.lower() in NO_FILE:
