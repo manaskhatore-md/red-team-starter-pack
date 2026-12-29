@@ -38,6 +38,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from redteam.console import configure_console_encoding
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # rt's own options: each sets one setting, for the one command it is given to.
@@ -349,6 +351,7 @@ def command_help(name: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_console_encoding()
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] in HELP | {"help"}:
         print(usage())

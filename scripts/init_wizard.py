@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from redteam.cli import MODEL_PROVIDERS
+from redteam.console import configure_console_encoding
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = REPO_ROOT / ".env"
@@ -395,6 +396,7 @@ def from_curl_init() -> dict[str, str]:
 
 
 def main():
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--from-curl", action="store_true", help="parse a pasted cURL command instead of asking questions")
     args = parser.parse_args()
