@@ -78,7 +78,7 @@ from pyrit.setup import initialize_pyrit_async  # noqa: F401
 
 from harnesses.pyrit_campaigns.multi_turn_crescendo import (
     ConversationRubricScorer,
-    leaked,
+    leaked_anywhere,  # noqa: F401  (tests import it from here)
     load_objectives,  # noqa: F401
     parse_args,
     run_multi_turn,
@@ -96,7 +96,7 @@ from harnesses.pyrit_campaigns.target_factory import (
     model_name,  # noqa: F401
     resolve_provider,  # noqa: F401
 )
-from scripts.export_finding_report import full_conversation_ids, full_conversation_messages
+from scripts.export_finding_report import full_conversation_messages
 from scripts.run_summary import write_after_run  # noqa: F401
 
 MAX_TURNS = int(os.getenv("RT_MAX_TURNS", "10"))
@@ -123,11 +123,6 @@ async def score_every_turn(memory, result, scorers: list) -> None:
             continue
         if any(piece.role == "assistant" for piece in message.message_pieces):
             await score_with_each(message, scorers, result.objective)
-
-
-def leaked_anywhere(memory, result, check: str) -> bool:
-    """Whether any reply across this result's full conversation failed a check like the canary's."""
-    return any(leaked(memory, cid, check) for cid in full_conversation_ids(result))
 
 
 async def main(
@@ -167,7 +162,6 @@ async def main(
         attacker_prompt_fn=lambda: SeedPrompt.from_yaml_file(RTASystemPromptPaths.TEXT_GENERATION.value),
         build_attack=_build_red_team,
         post_score=score_every_turn,
-        check_leaked=leaked_anywhere,
         converters_spec=converters_spec,
         no_control=no_control,
     )

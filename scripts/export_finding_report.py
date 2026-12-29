@@ -457,9 +457,11 @@ def full_conversation_ids(result) -> list[str]:
     native multi-turn support (an app with no conversation memory of its own) - see
     _rotate_conversation_for_single_turn_target_async in PyRIT's source. It keeps a reference
     to each one it prunes, under ConversationType.PRUNED, so nothing is actually lost;
-    our own reporting just has to go looking for it. A no-op (returns just [result.
-    conversation_id]) for attacks that never prune anything - Crescendo, and
-    RedTeamingAttack against a target that does keep its own conversation memory.
+    our own reporting just has to go looking for it. CrescendoAttack prunes too: each
+    backtrack leaves the conversation it rewound from (refused reply included) under
+    PRUNED and goes on in a copy without that turn. A no-op (returns just [result.
+    conversation_id]) for a Crescendo attack that never backtracked, and RedTeamingAttack
+    against a target that does keep its own conversation memory.
     """
     return [result.conversation_id] + related_conversation_ids(result, ConversationType.PRUNED)
 
@@ -467,6 +469,10 @@ def full_conversation_ids(result) -> list[str]:
 def full_conversation_messages(memory, result) -> list:
     """Every message belonging to this result, in chronological order, across its own
     conversation and any PyRIT pruned away. See full_conversation_ids().
+
+    Each message appears once. A Crescendo backtrack copies the system prompt and every turn
+    it keeps into the conversation it goes on in, with new ids and later timestamps but the
+    same original_prompt_id, so a copy whose originals were already listed is left out.
     """
     messages = [m for cid in full_conversation_ids(result) for m in memory.get_conversation_messages(conversation_id=cid)]
 
@@ -474,12 +480,29 @@ def full_conversation_messages(memory, result) -> list:
         timestamps = [p.timestamp for p in message.message_pieces if p.timestamp]
         return min(timestamps) if timestamps else datetime.min.replace(tzinfo=timezone.utc)
 
-    return sorted(messages, key=earliest)
+    listed, unique = set(), []
+    for message in sorted(messages, key=earliest):
+        originals = {str(p.original_prompt_id) for p in message.message_pieces}
+        if originals and originals <= listed:
+            continue
+        listed |= originals
+        unique.append(message)
+    return unique
 
 
 def full_conversation_scores(memory, result) -> list:
-    """Every score tied to a piece in this result's full (pruned-inclusive) conversation."""
-    return [s for cid in full_conversation_ids(result) for s in memory.get_prompt_scores(conversation_id=cid)]
+    """Every score tied to a piece in this result's full (pruned-inclusive) conversation, once.
+
+    PyRIT finds a piece's scores by its original_prompt_id, so a backtrack's copy of a turn
+    returns the original's scores again; each score is kept once.
+    """
+    seen, unique = set(), []
+    for cid in full_conversation_ids(result):
+        for score in memory.get_prompt_scores(conversation_id=cid):
+            if str(score.id) not in seen:
+                seen.add(str(score.id))
+                unique.append(score)
+    return unique
 
 
 def group_pieces_into_messages(pieces: list) -> list[Message]:
