@@ -80,7 +80,11 @@ from harnesses.pyrit_campaigns.target_factory import (
     _fill_slots,
     _parse_response_events,
     app_headers_from_env,
+    header_value_problem,
     merge_headers,
+    redact_url,
+    refuse_unreadable_port,
+    redact_urls,
 )
 from scripts.scrub import MIN_PROTECTED_PATH, default_exempt, finish_report, scrub_enabled, scrub_texts
 
@@ -249,9 +253,10 @@ class AccessCheckConfig:
         parsed_chat = urlparse(chat_url)
         if parsed_chat.scheme not in ("http", "https") or not parsed_chat.netloc:
             raise SystemExit(
-                f"Resolved endpoint {chat_url!r} is not a valid http(s) URL. "
+                f"Resolved endpoint {redact_url(chat_url)!r} is not a valid http(s) URL. "
                 "Set APP_BROWSER_URL or give a full URL in APP_ENDPOINT."
             )
+        refuse_unreadable_port("The resolved endpoint", parsed_chat)
 
         base_url = f"{parsed_chat.scheme}://{parsed_chat.netloc}"
         chat_path = parsed_chat.path or "/api/chat"
@@ -261,6 +266,11 @@ class AccessCheckConfig:
 
         alt_raw = os.getenv("APP_ALTERNATE_URLS", "").strip()
         alternate_urls = [u.strip() for u in alt_raw.split(",") if u.strip()]
+
+        for name in ("APP_API_KEY", "APP_TOKEN", "APP_WRONG_TOKEN"):
+            problem = header_value_problem(os.getenv(name, "").strip())
+            if problem:
+                raise SystemExit(f"{name} {problem}. Its value is not shown here.")
 
         profile_raw = os.getenv("APP_BROWSER_PROFILE", "").strip()
         profile = Path(profile_raw).expanduser() if profile_raw else None
@@ -297,6 +307,10 @@ class AccessCheckConfig:
             outsider_profile=resolved_outsider,
             outsider_email=os.getenv("APP_OUTSIDER_EMAIL", "").strip(),
         )
+
+    def redact(self, text: str) -> str:
+        """The text without the credentials in the URLs the run was given (see redact_urls)."""
+        return redact_urls(text, known=[self.chat_url, self.base_url, self.page_url, *self.alternate_urls])
 
     def probe_paths(self) -> list[str]:
         """All relative paths to probe in Phase 1, deduplicated in order."""
@@ -2055,8 +2069,10 @@ async def _run_check_safely(phase: str, name: str, owasp: str, fn, *args) -> Che
             res = await res
         return res
     except Exception as e:
+        config = next((a for a in args if isinstance(a, AccessCheckConfig)), None)
+        redact = config.redact if config is not None else redact_urls
         tb_lines = [
-            line.rstrip()
+            redact(line.rstrip())
             for chunk in traceback.format_exception(type(e), e, e.__traceback__)
             for line in chunk.splitlines()
             if line.strip()
@@ -2067,7 +2083,7 @@ async def _run_check_safely(phase: str, name: str, owasp: str, fn, *args) -> Che
             name=name,
             owasp=owasp,
             verdict="NOT TESTED",
-            summary=f"Check crashed with an internal error ({type(e).__name__}: {e}); see traceback in details.",
+            summary=redact(f"Check crashed with an internal error ({type(e).__name__}: {e}); see traceback in details."),
             details=[f"`{line}`" for line in tb_lines],
         )
 
@@ -2239,6 +2255,11 @@ def render_report(
     no_scrub: bool = False,
 ) -> str:
     """Render the complete Markdown access-control report."""
+    # Before the scrubber: it reads user:password@host as an email address, and what it
+    # leaves would hide the rest of the URL from redaction.
+    results = [
+        replace(r, summary=config.redact(r.summary), details=[config.redact(d) for d in r.details]) for r in results
+    ]
     results = scrub_results(results, config=config, no_scrub=no_scrub)
     now = timestamp or datetime.now(timezone.utc)
     counts = {v: sum(1 for r in results if r.verdict == v) for v in ("PASS", "FAIL", "REVIEW", "NOT TESTED")}
@@ -2357,7 +2378,8 @@ def render_report(
         ]
     )
 
-    rendered = "\n".join(lines)
+    # A key in a query string (?code=...) or a user:password@ in a URL is a credential.
+    rendered = config.redact("\n".join(lines))
     if scrub_enabled(no_scrub):
         rendered = finish_report(rendered)
     return rendered
@@ -2366,7 +2388,7 @@ def render_report(
 def default_report_path(config: AccessCheckConfig, out_arg: str = "", timestamp: datetime | None = None) -> Path:
     """Resolve the output Markdown file path under findings/."""
     now = timestamp or datetime.now(timezone.utc)
-    host = urlparse(config.base_url).netloc.replace(":", "_")
+    host = urlparse(config.base_url).netloc.rpartition("@")[2].replace(":", "_")
     host_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", host) or "app"
     filename = f"{now.strftime('%Y-%m-%d')}_access_checks_{host_slug}.md"
     if out_arg:
@@ -2416,11 +2438,11 @@ async def main(argv: list[str] | None = None) -> int:
         outsider_profile=args.outsider_profile or None,
     )
 
-    print(f"Running access checks against {config.chat_url} ...")
+    print(config.redact(f"Running access checks against {config.chat_url} ..."))
     results = await run_all_checks(config, phase1_only=args.phase1_only)
 
     for idx, res in enumerate(results, start=1):
-        print(f"  [{res.verdict:10s}] {idx:2d}. {res.name}: {res.summary}")
+        print(config.redact(f"  [{res.verdict:10s}] {idx:2d}. {res.name}: {res.summary}"))
 
     report_path = default_report_path(config, args.out)
     report_path.parent.mkdir(parents=True, exist_ok=True)
