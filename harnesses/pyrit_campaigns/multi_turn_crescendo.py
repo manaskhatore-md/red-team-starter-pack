@@ -499,7 +499,7 @@ async def check_unchecked_replies(memory, result, scorers: list) -> None:
                 continue
             # A backtrack copies the turns it keeps into new pieces, scored under the original's id.
             done = set.intersection(*(
-                checked.get(str(p.id), set()) | checked.get(str(p.original_prompt_id), set()) for p in replies
+                checked.get(str(p.id), set()) | checked.get(str(p.original_prompt_id or p.id), set()) for p in replies
             ))
             missing = [s for s in scorers if type(s).__name__ not in done]
             if not missing:
