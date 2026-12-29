@@ -96,7 +96,7 @@ form, so this suite is the one to run encoded too ([Encoding
 probes](../../README.md#encoding-probes)), and with [repeats](../../README.md#repeats):
 
 ```bash
-rt scan --probes prompt_injection --converters rot13,base64 --repeats 5
+rt scan --probes prompt_injection --converters rot13,base64 --repeats 3
 ```
 
 These probes each try once, in one message. A patient attacker escalates over many

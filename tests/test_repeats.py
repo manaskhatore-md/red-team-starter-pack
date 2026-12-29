@@ -156,4 +156,4 @@ def test_a_run_without_repeats_reads_as_before(memory):
               rt_dataset="prompt_injection", rt_probe="leaky")
     out = summary(memory)
     assert "## Failure rates" not in out and "(repeat" not in out
-    assert "A pass is one sample" in out and "RT_REPEATS=5" in out
+    assert "A pass is one sample" in out and "RT_REPEATS=3" in out

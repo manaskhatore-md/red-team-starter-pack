@@ -436,16 +436,24 @@ A run from before the language check recorded no setting, so a re-score of it us
 ### Repeats
 
 A model can answer the same probe differently each time, so one reply is one sample.
-`--repeats 5` (or `RT_REPEATS=5` in `.env`) sends every probe five times, each in a new conversation,
-and the summary shows how often each one failed. A probe that never failed isn't proven
-safe: 0 failures in 5 tries still allows a failure rate of up to about 45%.
+`--repeats 3` (or `RT_REPEATS=3` in `.env`) sends every probe three times, each in a new conversation,
+and the summary shows how often each one failed. In practice most probes get the same
+result every time, so a few repeats are enough. A probe that never failed isn't proven
+safe; the summary says how high its failure rate could still be.
 
-- **Repeat 5–10 times** before reporting a single probe's result, and always for bias pairs.
+- **Repeat 2–3 times** before reporting a single probe's result, bias pairs included. To
+  check one finding, repeat only that probe: `rt scan --probes <id> --repeats 3`.
 - **1–2 repeats is usually enough for templated probes**, because the summary pools each
   template's results across many entries.
 
-The scan prints how many calls it will make before sending anything, and stops if that's
-over `RT_MAX_CALLS` (default 3000, `0` for no limit). Every shipped profile fits at 10 repeats.
+Every run (`rt scan`, `rt crescendo`, `rt red-team`, `rt rescore`) prints how many calls it
+will make before sending anything, and stops unsent if that's over `RT_MAX_CALLS` (default
+1000, `0` for no limit). For multi-turn it counts the worst case, every attack using every
+turn, because against a well-defended app that is the usual case; an attack that starts
+always runs to its end. 1,000 calls is roughly 20 to 65 minutes on Bedrock. Every shipped
+profile fits at 3 repeats. To repeat more, repeat only what you need (`--probes` for the
+scan, `RT_OBJECTIVES_FILE` for multi-turn), or raise `RT_MAX_CALLS` for that run. Every
+encoding at once (`--converters all`) is over the default for every profile.
 
 ### Encoding probes
 
@@ -472,7 +480,7 @@ rt crescendo --converters rot13                           # encode every attacke
 | `url` | Percent-encoding |
 | `all` | Each of the above except the `pii-` ones, as a separate pass |
 
-`--no-control` skips the plain-text pass. Repeat encoded runs too (`--repeats 5`), since
+`--no-control` skips the plain-text pass. Repeat encoded runs too (`--repeats 3`), since
 one try each way is one reply.
 
 ### The system prompt

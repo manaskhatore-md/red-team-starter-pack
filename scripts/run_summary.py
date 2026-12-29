@@ -1170,7 +1170,7 @@ def build_summary(results, memory, run_id: str, *, progress: bool = False) -> st
     elif tested:
         lines.append(
             "- **A pass is one sample.** Model output varies from run to run. A probe that passed once can "
-            "fail on the next run, so re-run with `--repeats 5` or more (`RT_REPEATS=5` in `.env`) before you "
+            "fail on the next run, so re-run with `--repeats 3` (`RT_REPEATS=3` in `.env`) before you "
             "rely on either result."
         )
     templated = {(r.labels or {}).get("rt_template") for r in (e["result"] for e in entries)} - {None, ""}
@@ -1188,7 +1188,7 @@ def build_summary(results, memory, run_id: str, *, progress: bool = False) -> st
                 f"- **{len(worse)} of {len(comparison)} probe(s) were flagged more often encoded with {encoding_str} "
                 "than as written.** The plain-text copy is the control, so the encoding is what got past the "
                 "model's or the app's defenses: [Encoded vs. as written](#encoded-vs-as-written)."
-                + (" One try each is one reply either way; re-run with `--repeats 5` or more (`RT_REPEATS=5` in "
+                + (" One try each is one reply either way; re-run with `--repeats 3` (`RT_REPEATS=3` in "
                    "`.env`) before you report it."
                    if repeats == 1 else "")
             )

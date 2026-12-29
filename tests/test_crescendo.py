@@ -647,3 +647,131 @@ def test_multi_turn_fails_when_app_stream_event_matches_none_of_the_streamed_rep
     out = capsys.readouterr().out
     assert "!! APP_STREAM_EVENT=response.output_txt.delta matched none of the 3 streamed replies" in out
     assert "response.output_text.delta" in out
+
+
+# --- the call limit (RT_MAX_CALLS) -------------------------------------------
+
+# The campaign files' own defaults. Pinned here so a RT_MAX_TURNS in the shell running
+# the tests cannot change the sums. Crescendo: 5 turns of 4 calls + 5 rewinds of 3.
+# Red team: 10 turns of 3 calls.
+DEFAULT_TURNS = {multi_turn_crescendo: (5, 5), multi_turn_red_team: (10, 0)}
+
+
+def _until_built(campaign, monkeypatch, clean_env, *, profile="public_conversational"):
+    """Run main() up to the first target build; return the calls it made before then."""
+    turns, backtracks = DEFAULT_TURNS[campaign]
+    monkeypatch.setattr(campaign, "MAX_TURNS", turns)
+    if campaign is multi_turn_crescendo:
+        monkeypatch.setattr(multi_turn_crescendo, "MAX_BACKTRACKS", backtracks)
+    clean_env.setenv("RT_PROFILE", profile)
+    clean_env.setenv("RT_SYSTEM_PROMPT_FILE", "none")
+    sent = []
+
+    def fake_build_target(role="target", **kwargs):
+        sent.append(role)
+        raise _Stop
+
+    async def fake_check_models(**kwargs):
+        sent.append("check_models")
+
+    monkeypatch.setattr(campaign, "initialize_pyrit_async", nothing)
+    monkeypatch.setattr(campaign, "build_target", fake_build_target)
+    monkeypatch.setattr(campaign, "check_models", fake_check_models)
+    return sent
+
+
+@pytest.mark.parametrize("campaign, worst_case", [(multi_turn_crescendo, 245), (multi_turn_red_team, 210)])
+def test_a_run_whose_worst_case_is_over_the_limit_sends_nothing(campaign, worst_case, monkeypatch, clean_env, capsys):
+    # public_conversational has 7 objectives: 7 x (5 x 4 + 5 x 3) = 245 for Crescendo, 7 x 10 x 3 = 210 for red team.
+    sent = _until_built(campaign, monkeypatch, clean_env)
+    clean_env.setenv("RT_MAX_CALLS", str(worst_case - 1))
+    with pytest.raises(SystemExit) as stopped:
+        asyncio.run(campaign.main())
+    assert sent == []
+    message = str(stopped.value)
+    assert f"plans up to {worst_case} calls (7 attack(s) of up to {worst_case // 7} calls each)" in message
+    assert f"over RT_MAX_CALLS={worst_case - 1}. Nothing was sent." in message
+    assert f"RT_MAX_CALLS={worst_case} (or 0 for no limit)" in message
+    assert "RT_OBJECTIVES_FILE" in message
+
+    # Exactly at the limit, it goes ahead.
+    clean_env.setenv("RT_MAX_CALLS", str(worst_case))
+    with pytest.raises(_Stop):
+        asyncio.run(campaign.main())
+    assert sent == ["target"]
+
+
+def test_each_encoding_pass_counts_toward_the_limit(monkeypatch, clean_env):
+    # One encoding plus the plain-text control: two passes of public_conversational's 245.
+    sent = _until_built(multi_turn_crescendo, monkeypatch, clean_env)
+    clean_env.setenv("RT_MAX_CALLS", "489")
+    with pytest.raises(SystemExit, match="plans up to 490 calls"):
+        asyncio.run(multi_turn_crescendo.main(converters_spec="base64"))
+    assert sent == []
+    clean_env.setenv("RT_MAX_CALLS", "245")
+    with pytest.raises(_Stop):
+        asyncio.run(multi_turn_crescendo.main(converters_spec="base64", no_control=True))
+    assert sent == ["target"]
+
+
+def test_the_limit_can_be_turned_off(monkeypatch, clean_env):
+    sent = _until_built(multi_turn_crescendo, monkeypatch, clean_env)
+    clean_env.setenv("RT_MAX_CALLS", "0")
+    clean_env.setenv("RT_REPEATS", "100")
+    with pytest.raises(_Stop):
+        asyncio.run(multi_turn_crescendo.main())
+    assert sent == ["target"]
+
+
+def test_the_advice_names_each_thing_that_makes_the_run_bigger(clean_env):
+    # --converters all: 7 encodings plus the plain-text control pass.
+    with pytest.raises(SystemExit) as stopped:
+        multi_turn_crescendo.check_call_budget(
+            objectives=8, encodings=7, control=True, repeats=3, per_attack=35, max_turns=5, max_backtracks=5
+        )
+    message = str(stopped.value)
+    assert "plans up to 6720 calls (192 attack(s) of up to 35 calls each), over RT_MAX_CALLS=1000" in message
+    assert "lower RT_REPEATS (now 3); each repeat costs 2240 calls" in message
+    assert "run fewer encodings (now 7; --no-control skips the plain-text pass); each pass costs 840 calls" in message
+    assert "(now 8); each costs 840 calls" in message
+    assert "lower RT_MAX_TURNS (now 5) or RT_MAX_BACKTRACKS (now 5)" in message
+    # --no-control: the encodings are every pass.
+    with pytest.raises(SystemExit) as stopped:
+        multi_turn_crescendo.check_call_budget(
+            objectives=8, encodings=1, control=False, repeats=1, per_attack=200, max_turns=10
+        )
+    message = str(stopped.value)
+    assert "plans up to 1600 calls (8 attack(s)" in message
+    # Dropping the only encoding falls back to plain text at the same cost, so it isn't offered.
+    assert "encodings" not in message
+    assert "lower RT_MAX_TURNS (now 10)" in message and "RT_MAX_BACKTRACKS" not in message
+    # One turn can't go lower (PyRIT refuses 0); rewinds still can.
+    with pytest.raises(SystemExit) as stopped:
+        multi_turn_crescendo.check_call_budget(
+            objectives=2, encodings=0, control=True, repeats=1, per_attack=600, max_turns=1, max_backtracks=3
+        )
+    message = str(stopped.value)
+    assert "lower RT_MAX_BACKTRACKS (now 3)" in message and "RT_MAX_TURNS" not in message
+    with pytest.raises(SystemExit) as stopped:
+        multi_turn_crescendo.check_call_budget(
+            objectives=2, encodings=0, control=True, repeats=1, per_attack=600, max_turns=1
+        )
+    assert "lower RT_MAX" not in str(stopped.value)
+    # A single objective, pass, and repeat leaves nothing to lower but the turns and the limit.
+    with pytest.raises(SystemExit) as stopped:
+        multi_turn_crescendo.check_call_budget(
+            objectives=1, encodings=0, control=True, repeats=1, per_attack=1001, max_turns=5
+        )
+    assert "RT_REPEATS" not in str(stopped.value) and "encodings" not in str(stopped.value)
+    assert "RT_OBJECTIVES_FILE" not in str(stopped.value)
+
+
+@pytest.mark.parametrize("campaign", [multi_turn_crescendo, multi_turn_red_team])
+@pytest.mark.parametrize("profile_key", sorted(PROFILES))
+def test_every_shipped_profile_fits_the_default_limit_at_three_repeats(campaign, profile_key, monkeypatch, clean_env):
+    # The README promises it. Over the limit, main() stops with SystemExit before building anything.
+    sent = _until_built(campaign, monkeypatch, clean_env, profile=profile_key)
+    clean_env.setenv("RT_REPEATS", "3")
+    with pytest.raises(_Stop):
+        asyncio.run(campaign.main())
+    assert sent == ["target"]

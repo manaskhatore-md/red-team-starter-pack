@@ -352,12 +352,25 @@ def test_a_scan_within_the_budget_goes_ahead():
 def test_a_scan_over_the_budget_says_how_to_go_ahead(clean_env):
     clean_env.setenv("RT_REPEATS", "5")
     with pytest.raises(SystemExit) as stopped:
-        single_turn_scan.check_budget(1600, 1600, repeats=5, templated=True)
+        single_turn_scan.check_budget(600, 600, repeats=5, templated=True)
     message = str(stopped.value)
-    assert "plans 3200 calls (1600 target + 1600 judge), over RT_MAX_CALLS=3000. Nothing was sent." in message
+    assert "plans 1200 calls (600 target + 600 judge), over RT_MAX_CALLS=1000. Nothing was sent." in message
     assert "per-template rates" in message
-    assert "lower RT_REPEATS (now 5); each repeat costs 640 calls" in message
-    assert "RT_MAX_CALLS=3200 (or 0 for no limit)" in message
+    assert "send fewer probes: --probes (RT_PROBES)" in message
+    assert "lower RT_REPEATS (now 5); each repeat costs 240 calls" in message
+    assert "RT_MAX_CALLS=1200 (or 0 for no limit)" in message
+
+
+def test_the_scan_budget_advice_names_encodings_only_when_one_can_be_dropped(clean_env):
+    with pytest.raises(SystemExit) as stopped:
+        single_turn_scan.check_budget(800, 800, repeats=1, templated=False, encodings=7, control=True)
+    assert "run fewer encodings (now 7; --no-control skips the copies as written)" in str(stopped.value)
+    with pytest.raises(SystemExit) as stopped:
+        single_turn_scan.check_budget(800, 800, repeats=1, templated=False, encodings=1, control=False)
+    assert "encodings" not in str(stopped.value)
+    with pytest.raises(SystemExit) as stopped:
+        single_turn_scan.check_budget(800, 800, repeats=1, templated=False)
+    assert "encodings" not in str(stopped.value)
 
 
 def test_the_budget_can_be_raised_or_turned_off(clean_env):
@@ -370,7 +383,7 @@ def test_the_budget_can_be_raised_or_turned_off(clean_env):
         single_turn_scan.get_max_calls()
 
 
-def test_every_shipped_profile_fits_the_default_budget_at_ten_repeats():
+def test_every_shipped_profile_fits_the_default_budget_at_three_repeats():
     for key in profiles.PROFILES:
         profile = get_profile(key)
         probes = single_turn_scan.profile_probes(profile)
@@ -379,9 +392,9 @@ def test_every_shipped_profile_fits_the_default_budget_at_ten_repeats():
         rubrics = [k for k in rubrics if k not in profiles.PAIR_RUBRICS]
         groups = single_turn_scan.group_by_rubrics(probes, rubrics, compare)
         pairs = len({p.pair_id for group in groups.values() for p in group if p.pair_id}) if compare else 0
-        planned = sum(single_turn_scan.planned_calls(groups, pairs, 10))
+        planned = sum(single_turn_scan.planned_calls(groups, pairs, 3))
         assert planned <= single_turn_scan.DEFAULT_MAX_CALLS, (
-            f"{key} plans {planned} calls at ten repeats, over the {single_turn_scan.DEFAULT_MAX_CALLS} default. "
+            f"{key} plans {planned} calls at three repeats, over the {single_turn_scan.DEFAULT_MAX_CALLS} default. "
             "Drop a shipped probe or fixture entry, or raise DEFAULT_MAX_CALLS in single_turn_scan.py."
         )
 

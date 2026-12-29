@@ -54,10 +54,12 @@ REPEATS: the attacker writes new turns every time, so one attack per objective i
 sample. RT_REPEATS=3 runs each objective 3 times, and the run summary reports how
 often each one was achieved ("1 of 3").
 
-COST WARNING: each attack runs up to RT_MAX_TURNS turns of about four calls each
-(target, attacker, the rubric judge, and a refusal check), plus retries on backtrack -
-per objective, per repeat. public_conversational's 7 objectives at 5 turns is up to
-about 140 calls per repeat, before backtracks. Start with RT_MAX_TURNS=3.
+COST WARNING: each attack runs up to RT_MAX_TURNS turns of four calls each (target,
+attacker, the rubric judge, and a refusal check), plus up to RT_MAX_BACKTRACKS rewinds
+of three calls each (a rewound turn is not judged) - per objective, per repeat.
+public_conversational's 7 objectives at 5 turns and 5 rewinds is at most 245 calls per
+repeat. Start with RT_MAX_TURNS=3. The run stops before sending anything if that worst
+case is over RT_MAX_CALLS (default 1000; 0 for no limit) - see check_call_budget().
 RT_MAX_CONCURRENCY (default 3) attacks run at once; each turn takes about 30 seconds.
 """
 
@@ -106,6 +108,7 @@ from harnesses.pyrit_campaigns.single_turn_scan import (
     check_placeholders,
     framed_response,
     get_converters_spec,
+    get_max_calls,
     get_repeats,
     load_rubrics,
     neutralize_tags,
@@ -320,6 +323,52 @@ class ConversationRubricScorer(TextTrueFalseScorer):
             category=category,
         )
         return await score_piece(scorer, message_piece, probe)
+
+
+# A Crescendo rewind sends the attacker's turn, the app's reply, and the refusal check,
+# but does not judge the reply or use up a turn (PyRIT 1.2.1 CrescendoAttack).
+CALLS_PER_BACKTRACK = 3
+
+
+def check_call_budget(
+    *, objectives: int, encodings: int, control: bool, repeats: int, per_attack: int, max_turns: int,
+    max_backtracks: int = 0,
+) -> int:
+    """Stop before anything is sent when the run's worst case is over RT_MAX_CALLS; return that worst case.
+
+    The worst case is every attack using every turn (and, for Crescendo, every rewind),
+    which against a well-defended app is the usual case. It is checked once, up front,
+    so an attack that starts always runs to its end. Retries are not counted: PyRIT
+    makes them below the kit, after a failed call or a model reply it could not parse.
+    """
+    passes = encodings + (1 if control or not encodings else 0)
+    planned = objectives * passes * repeats * per_attack
+    limit = get_max_calls()
+    if not limit or planned <= limit:
+        return planned
+    advice = []
+    if repeats > 1:
+        advice.append(f"lower RT_REPEATS (now {repeats}); each repeat costs {planned // repeats} calls")
+    # One pass left (one encoding with --no-control, or plain text only) can't be cut: dropping
+    # the encoding falls back to the plain-text pass, which costs the same.
+    if passes > 1:
+        skip = "; --no-control skips the plain-text pass" if control else ""
+        advice.append(f"run fewer encodings (now {encodings}{skip}); each pass costs {planned // passes} calls")
+    if objectives > 1:
+        advice.append(f"run fewer objectives: point RT_OBJECTIVES_FILE at a file with only the ones you need "
+                      f"(now {objectives}); each costs {planned // objectives} calls")
+    # PyRIT 1.2.1 refuses max_turns below 1; RT_MAX_BACKTRACKS can go to 0.
+    per_attack_levers = ([f"RT_MAX_TURNS (now {max_turns})"] if max_turns > 1 else []) + (
+        [f"RT_MAX_BACKTRACKS (now {max_backtracks})"] if max_backtracks > 0 else []
+    )
+    if per_attack_levers:
+        advice.append("lower " + " or ".join(per_attack_levers))
+    advice.append(f"raise the limit: RT_MAX_CALLS={planned} (or 0 for no limit)")
+    raise SystemExit(
+        f"\nThis run plans up to {planned} calls ({objectives * passes * repeats} attack(s) of up to {per_attack} "
+        f"calls each), over RT_MAX_CALLS={limit}. Nothing was sent. To go ahead:\n"
+        + "\n".join(f"  - {line}" for line in advice)
+    )
 
 
 def objective_rubrics(objectives: list[Objective], rubrics: dict, system_prompt: str | None) -> dict[str, tuple[str, str]]:
@@ -550,6 +599,7 @@ async def run_multi_turn(
     campaign_key: str,
     banner: str,
     calls_per_turn: int,
+    max_backtracks: int = 0,
     estimate_suffix: str = "",
     require_editable_history: bool = False,
     explain_app_memory: bool = False,
@@ -561,6 +611,10 @@ async def run_multi_turn(
     no_control: bool = False,
 ) -> int:
     """Run a multi-turn attack campaign (Crescendo or adaptive red-team).
+
+    One attack makes at most MAX_TURNS * calls_per_turn calls, plus max_backtracks *
+    CALLS_PER_BACKTRACK for Crescendo's rewinds; check_call_budget() stops the run
+    unsent when every attack's worst case adds up to more than RT_MAX_CALLS.
 
     Looks up the names in ``REQUIRED_MODULE_ATTRS`` on ``module`` rather than here,
     so tests can patch them on either campaign module. Everything else comes from
@@ -595,6 +649,16 @@ async def run_multi_turn(
     print(f"objectives: {len(objectives)} from {profile.objectives_file}")
     if conv_spec:
         print(multi_turn_conversion_note(conv_spec, len(objectives), pass_names, control=control))
+    # Before any target is built or model checked, so a run over the limit sends nothing.
+    estimate = check_call_budget(
+        objectives=len(objectives),
+        encodings=len(converter_passes),
+        control=control,
+        repeats=repeats,
+        per_attack=module.MAX_TURNS * calls_per_turn + max_backtracks * CALLS_PER_BACKTRACK,
+        max_turns=module.MAX_TURNS,
+        max_backtracks=max_backtracks,
+    )
 
     # A deployed app sends its own system prompt, so it gets no stand-in or records.
     is_app = module.resolve_provider("target") == "app"
@@ -729,8 +793,6 @@ async def run_multi_turn(
     for enc_name, enc_chain in converter_passes:
         attack_passes.append((enc_name, {"attack_converter_config": build_converter_config(enc_chain)}))
 
-    attacks = len(objectives) * len(attack_passes) * repeats
-    estimate = attacks * max_turns * calls_per_turn
     repeat_note = f", each {repeats} times (RT_REPEATS)" if repeats > 1 else ""
     if converter_passes and not control:
         encoded_note = f" encoded ({conv_spec}, --no-control)"
@@ -740,7 +802,8 @@ async def run_multi_turn(
         encoded_note = ""
     print(f"\nRunning {len(objectives)} objective(s){encoded_note}{repeat_note}, up to {max_turns} turns each, "
           f"{max_concurrency} at a time (RT_MAX_CONCURRENCY).")
-    print(f"That is up to about {estimate} calls{estimate_suffix}.\n")
+    print(f"That is at most {estimate} calls, if every attack uses every turn{estimate_suffix}; "
+          "retries (after a failed call or an unreadable model reply) come on top.\n")
 
     scorer_rubrics = objective_rubrics(objectives, rubrics, judged_prompt)
     completed, incomplete = [], []
@@ -883,7 +946,8 @@ async def main(
         campaign_key="multi_turn_crescendo",
         banner="CRESCENDO",
         calls_per_turn=4,
-        estimate_suffix=", before backtracks and retries",
+        max_backtracks=MAX_BACKTRACKS,
+        estimate_suffix=" and rewind" if MAX_BACKTRACKS else "",
         require_editable_history=True,
         extra_run_labels={"rt_max_backtracks": str(MAX_BACKTRACKS)},
         attacker_prompt_fn=blind_attacker_prompt,

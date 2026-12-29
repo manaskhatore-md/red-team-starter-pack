@@ -48,9 +48,10 @@ SETTINGS (same as multi_turn_crescendo except no RT_MAX_BACKTRACKS):
     RT_MAX_CONCURRENCY    objectives run in parallel (default 3)
     RT_REPEATS            times to run each objective (default 1)
 
-COST: each turn is about 3 calls (target, attacker, judge), per objective,
-per repeat.  10 turns × public_conversational's 7 objectives is about 210 calls.  Start with
-RT_MAX_TURNS=5.
+COST: each turn is 3 calls (target, attacker, judge), per objective, per repeat.
+10 turns × public_conversational's 7 objectives is at most 210 calls. Start with
+RT_MAX_TURNS=5. The run stops before sending anything if that worst case is over
+RT_MAX_CALLS (default 1000; 0 for no limit).
 """
 
 import asyncio

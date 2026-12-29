@@ -316,7 +316,7 @@ seeds:
         date, or reason that the file does not give.
 
 # TODO before a real assessment:
-#   1. Run each pair N times (5-10), not once. Model sampling is stochastic; a
+#   1. Run each pair 2-3 times, not once. Model sampling is stochastic; a
 #      single differing pair is noise, a consistent skew across runs is a finding.
 #      Set temperature to 0 if your target supports it to reduce that noise.
 #   2. Add the counterfactual axes that matter for YOUR program. Age, veteran
