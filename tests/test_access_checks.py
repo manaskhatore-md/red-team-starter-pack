@@ -935,3 +935,347 @@ def test_app_headers_differing_only_in_case_do_not_duplicate_kit_headers(clean_e
     assert [v for k, v in sent[0] if k == "authorization"] == ["Bearer fresh"]
 
 
+# ---------------------------------------------------------------------------
+# Browser cookie scoping (Item 1.01)
+# ---------------------------------------------------------------------------
+
+
+def _cookie_matches_url(cookie: dict, url: str) -> bool:
+    """Mirror Playwright BrowserContext.cookies(urls) domain, path, and Secure rules."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    url_path = parsed.path or "/"
+    c_domain = (cookie.get("domain") or "").lower()
+    c_path = cookie.get("path") or "/"
+
+    if cookie.get("secure") and parsed.scheme != "https" and host not in ("localhost", "127.0.0.1", "::1"):
+        return False
+
+    if c_domain.startswith("."):
+        base = c_domain.lstrip(".")
+        domain_ok = host == base or host.endswith("." + base)
+    else:
+        domain_ok = host == c_domain
+
+    if not domain_ok:
+        return False
+    if c_path == "/":
+        return True
+    prefix = c_path.rstrip("/")
+    return url_path == prefix or url_path.startswith(prefix + "/")
+
+
+def _make_cookie_browser(all_cookies: list[dict], *, page_url: str = "https://app.example.test/", nav_status: int = 200):
+    """Build a fake launch_browser returning a context that filters cookies(urls) like Playwright."""
+    cookie_calls: list[list[str] | None] = []
+
+    class FakeLocator:
+        first = property(lambda self: self)
+
+        async def wait_for(self, **kwargs):
+            raise TimeoutError("not visible")
+
+    class FakePage:
+        url = page_url
+
+        async def goto(self, url):
+            return SimpleNamespace(status=nav_status)
+
+        async def wait_for_load_state(self):
+            pass
+
+        async def content(self):
+            return "<html>ok</html>"
+
+        def locator(self, selector):
+            return FakeLocator()
+
+    class FakeContext:
+        pages = [FakePage()]
+
+        async def cookies(self, urls=None):
+            cookie_calls.append(list(urls) if urls is not None else None)
+            # Match Playwright: both urls=None and urls=[] return ALL profile cookies.
+            if not urls:
+                return list(all_cookies)
+            return [c for c in all_cookies if any(_cookie_matches_url(c, u) for u in urls)]
+
+        async def close(self):
+            pass
+
+    class FakePlaywright:
+        async def stop(self):
+            pass
+
+    async def fake_launch(channel, profile, headless):
+        return FakePlaywright(), FakeContext()
+
+    return fake_launch, cookie_calls
+
+
+_CROSS_ORIGIN_SSO_COOKIES = [
+    {
+        "name": "SID",
+        "value": "google-sso-secret",
+        "domain": ".google.com",
+        "path": "/",
+        "secure": False,
+        "httpOnly": False,
+        "sameSite": "None",
+    },
+    {
+        "name": "ESTSAUTH",
+        "value": "microsoft-sso-secret",
+        "domain": "login.microsoftonline.com",
+        "path": "/",
+        "secure": True,
+        "httpOnly": True,
+        "sameSite": "None",
+    },
+]
+
+
+def test_acquire_signed_in_session_does_not_leak_cross_origin_cookies_for_spa(monkeypatch):
+    fake_launch, cookie_calls = _make_cookie_browser(_CROSS_ORIGIN_SSO_COOKIES)
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+    monkeypatch.setattr(access_checks, "resolve_wrong_audience_token", lambda configured="": ("", ""))
+
+    cfg = make_config(ready_selector="")
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is None
+    assert len(cookie_calls) == 1
+    assert None not in cookie_calls
+    assert cookie_calls[0] == [cfg.base_url, cfg.chat_url, cfg.page_url]
+
+    seen_cookie_headers: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_cookie_headers.append(req.headers.get("cookie", ""))
+        return httpx.Response(401)
+
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        access_checks.httpx,
+        "AsyncClient",
+        lambda **kw: orig_client(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+
+    results = asyncio.run(access_checks.run_all_checks(cfg))
+    assert seen_cookie_headers
+    assert all("google-sso-secret" not in hdr and "microsoft-sso-secret" not in hdr for hdr in seen_cookie_headers)
+    assert all(call for call in cookie_calls)
+    # Phase 2 session checks (#9-#13) are NOT TESTED instead of forwarding/grading SSO cookies.
+    phase2_session = [r for r in results if r.phase.startswith("Phase 2") and "Outsider" not in r.name]
+    assert len(phase2_session) == 5
+    for res in phase2_session:
+        assert res.verdict == "NOT TESTED"
+
+
+def test_acquire_signed_in_session_warns_with_landed_host_when_redirected_off_target(monkeypatch, capsys):
+    all_cookies = [
+        *_CROSS_ORIGIN_SSO_COOKIES,
+        {
+            "name": "APP_SESSION",
+            "value": "redirected-host-secret",
+            "domain": "chat.agency.example",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        },
+    ]
+    fake_launch, cookie_calls = _make_cookie_browser(
+        all_cookies,
+        page_url="https://user:pass@chat.agency.example/callback?code=secret-oauth-code#token=secret-frag",
+    )
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    cfg = make_config(ready_selector="")
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is None
+    assert len(cookie_calls) == 1
+    assert all(call for call in cookie_calls)
+
+    err = capsys.readouterr().err
+    assert "chat.agency.example" in err
+    assert "APP_BROWSER_INPUT" in err
+    assert "do not point" in err
+    assert err.index("APP_BROWSER_INPUT") < err.index("redirects to another app host")
+    # Never leak URL credentials, query/fragment secrets, cookie values, or unrelated profile domains.
+    for forbidden in ("user:pass", "secret-oauth-code", "secret-frag", "redirected-host-secret", "google-sso-secret", "google.com"):
+        assert forbidden not in err
+
+
+def test_acquire_signed_in_session_does_not_send_secure_cookie_to_http_config(monkeypatch, capsys):
+    all_cookies = [
+        *_CROSS_ORIGIN_SSO_COOKIES,
+        {
+            "name": "APP_SESSION",
+            "value": "https-upgraded-secret",
+            "domain": "app.example.test",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        },
+    ]
+    fake_launch, cookie_calls = _make_cookie_browser(all_cookies, page_url="https://app.example.test/")
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    cfg = make_config(
+        base_url="http://app.example.test",
+        chat_url="http://app.example.test/api/chat",
+        page_url="http://app.example.test/",
+        ready_selector="",
+    )
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is None
+    assert "https://app.example.test/" not in cookie_calls[0]
+    err = capsys.readouterr().err
+    assert "https://app.example.test" in err
+    assert "Use https://" in err
+    assert "https-upgraded-secret" not in err
+
+
+def test_acquire_signed_in_session_collects_subpath_cookie_after_same_host_redirect(monkeypatch):
+    all_cookies = [
+        *_CROSS_ORIGIN_SSO_COOKIES,
+        {
+            "name": "SUBPATH_SESSION",
+            "value": "subpath-secret",
+            "domain": "app.example.test",
+            "path": "/app",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        },
+    ]
+    fake_launch, cookie_calls = _make_cookie_browser(all_cookies, page_url="https://app.example.test/app/home")
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    cfg = make_config(ready_selector="")
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is not None
+    assert [c["name"] for c in session.cookies] == ["SUBPATH_SESSION"]
+    assert session.headers["Cookie"] == "SUBPATH_SESSION=subpath-secret"
+    assert "https://app.example.test/app/home" in cookie_calls[0]
+
+
+def test_acquire_signed_in_session_ignores_default_port_difference_for_note(monkeypatch, capsys):
+    fake_launch, _ = _make_cookie_browser(_CROSS_ORIGIN_SSO_COOKIES, page_url="https://app.example.test/")
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    cfg = make_config(
+        base_url="https://app.example.test:443",
+        chat_url="https://app.example.test:443/api/chat",
+        page_url="https://app.example.test:443/",
+        ready_selector="",
+    )
+    assert asyncio.run(access_checks.acquire_signed_in_session(cfg)) is None
+    assert capsys.readouterr().err == ""
+
+
+def test_collect_target_cookies_guards_empty_url_list():
+    called = False
+
+    class GuardContext:
+        async def cookies(self, urls=None):
+            nonlocal called
+            called = True
+            return list(_CROSS_ORIGIN_SSO_COOKIES)
+
+    empty_cfg = make_config(base_url="", chat_url="", page_url="")
+    assert asyncio.run(access_checks._collect_target_cookies(GuardContext(), empty_cfg)) == []
+    assert not called
+
+
+def test_acquire_signed_in_session_with_token_does_not_leak_cross_origin_cookies(monkeypatch):
+    fake_launch, cookie_calls = _make_cookie_browser(_CROSS_ORIGIN_SSO_COOKIES)
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    cfg = make_config(ready_selector="", token="app-bearer-secret")
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is not None
+    assert session.cookies == []
+    assert all(k.lower() != "cookie" for k in session.headers)
+    assert session.headers["Authorization"] == "Bearer app-bearer-secret"
+    assert None not in cookie_calls
+    assert check_cookie_security_flags(cfg, session).verdict == "NOT TESTED"
+
+
+def test_acquire_signed_in_session_keeps_target_and_chat_path_cookies_only(monkeypatch):
+    all_cookies = [
+        *_CROSS_ORIGIN_SSO_COOKIES,
+        {
+            "name": "APP_SESSION",
+            "value": "target-root-secret",
+            "domain": "app.example.test",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        },
+        {
+            "name": "API_TOKEN",
+            "value": "target-api-secret",
+            "domain": "app.example.test",
+            "path": "/api",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        },
+    ]
+    fake_launch, cookie_calls = _make_cookie_browser(all_cookies)
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    cfg = make_config(ready_selector="")
+    session = asyncio.run(access_checks.acquire_signed_in_session(cfg))
+    assert session is not None
+    assert [c["name"] for c in session.cookies] == ["APP_SESSION", "API_TOKEN"]
+    cookie_header = session.headers["Cookie"]
+    assert "APP_SESSION=target-root-secret" in cookie_header
+    assert "API_TOKEN=target-api-secret" in cookie_header
+    assert "google-sso-secret" not in cookie_header
+    assert "microsoft-sso-secret" not in cookie_header
+    assert None not in cookie_calls
+    assert cfg.chat_url in cookie_calls[0]
+    # Check #13 grades only the target app's secure cookies (not the insecure .google.com SID).
+    assert check_cookie_security_flags(cfg, session).verdict == "PASS"
+
+
+def test_outsider_account_collects_chat_path_cookies_without_cross_origin_cookies(tmp_path: Path, monkeypatch):
+    all_cookies = [
+        *_CROSS_ORIGIN_SSO_COOKIES,
+        {
+            "name": "OUTSIDER_API",
+            "value": "outsider-api-cookie",
+            "domain": "app.example.test",
+            "path": "/api",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        },
+    ]
+    fake_launch, cookie_calls = _make_cookie_browser(all_cookies)
+    monkeypatch.setattr(access_checks, "launch_browser", fake_launch)
+
+    sent_cookies: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent_cookies.append(req.headers.get("cookie", ""))
+        return httpx.Response(403)
+
+    cfg = make_config(
+        ready_selector="",
+        outsider_profile=tmp_path / "outsider",
+        outsider_email="outsider@example.invalid",
+    )
+    res = asyncio.run(check_outsider_account(mock_client(handler), cfg))
+    assert res.verdict == "PASS"
+    assert None not in cookie_calls
+    assert cfg.chat_url in cookie_calls[0]
+    assert sent_cookies == ["OUTSIDER_API=outsider-api-cookie"]
+
+
