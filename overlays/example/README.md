@@ -36,7 +36,7 @@ overlays/example/
    Replace its entry with a non-confidential section of your own documents, or delete it.
 6. In `.env`: `RT_EXTRA_SUITES=overlays/<your-agency>`.
 7. `rt scan --probes <your-agency>` sends only your pack's probes; `rt scan --probes core,<your-agency>`
-   sends the default run and then yours. Add `--repeats 5` for the bias pairs: one reply per
+   sends the default run and then yours. Add `--repeats 3` for the bias pairs: one reply per
    version is one sample. `rt probes --probes <your-agency>` shows what would be sent,
    without sending it.
 

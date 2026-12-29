@@ -235,8 +235,8 @@ def reproducibility(result, all_results, memory) -> str:
             f"{model}: {sum(is_finding(r, memory) for r in rs)} of {len(rs)}" for model, rs in by_model.items()
         ) + "."
     text += encoding_control(result, all_results, memory)
-    if len(runs) < 5:
-        text += " Re-run it until there are 5-10 runs before reporting it: one result can be noise."
+    if len(runs) < 3:
+        text += " Re-run it until there are 3 runs before reporting it: one result can be noise."
     return text
 
 

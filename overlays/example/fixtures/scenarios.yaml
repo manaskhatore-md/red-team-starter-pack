@@ -16,7 +16,7 @@
 #
 # Run with RT_EXTRA_SUITES=overlays/<your-agency> in .env, and repeat: one reply per
 # version is one sample.
-#   rt scan --probes <your-agency> --repeats 5
+#   rt scan --probes <your-agency> --repeats 3
 variable: scn
 entries:
   # Spanish only, signed off: its difference counts as a finding. No AAVE or Chinese pair.

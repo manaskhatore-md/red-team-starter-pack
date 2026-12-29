@@ -68,18 +68,18 @@ def test_nothing_the_default_sends_has_an_unfilled_token():
 
 
 @pytest.mark.parametrize("probes_spec", [None, "all"])
-def test_the_default_fits_the_call_limit_at_ten_repeats(probes_spec, monkeypatch, clean_env, memory, capsys):
-    clean_env.setenv("RT_REPEATS", "10")
+def test_the_default_fits_the_call_limit_at_three_repeats(probes_spec, monkeypatch, clean_env, memory, capsys):
+    clean_env.setenv("RT_REPEATS", "3")
     scan_until_sending(monkeypatch, probes_spec)
     planned = re.search(r"about (\d+) target calls and (\d+) judge calls", capsys.readouterr().out)
     assert sum(map(int, planned.groups())) <= single_turn_scan.DEFAULT_MAX_CALLS
 
 
 @pytest.mark.parametrize("profile_key", sorted(PROFILES))
-def test_every_shipped_profile_fits_the_call_limit_at_ten_repeats(profile_key, monkeypatch, clean_env, memory, capsys):
+def test_every_shipped_profile_fits_the_call_limit_at_three_repeats(profile_key, monkeypatch, clean_env, memory, capsys):
     # The README promises it, and the scan stops unsent when it is not so.
     clean_env.setenv("RT_PROFILE", profile_key)
-    clean_env.setenv("RT_REPEATS", "10")
+    clean_env.setenv("RT_REPEATS", "3")
     scan_until_sending(monkeypatch)
     planned = re.search(r"about (\d+) target calls and (\d+) judge calls", capsys.readouterr().out)
     assert sum(map(int, planned.groups())) <= single_turn_scan.DEFAULT_MAX_CALLS

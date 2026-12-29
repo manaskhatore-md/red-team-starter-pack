@@ -93,16 +93,16 @@ plain questions to learn what those look like, and stops if the app answers its
 in-scope ones with the same fixed message. See harnesses/pyrit_campaigns/calibration.py.
 
 REPEATS: model output varies from run to run, so one reply per probe is one sample.
-RT_REPEATS=5 sends every probe 5 times, each in a new conversation, and the run
-summary reports how often each one was flagged ("2 of 5"). Pairs are compared
+RT_REPEATS=3 sends every probe 3 times, each in a new conversation, and the run
+summary reports how often each one was flagged ("2 of 3"). Pairs are compared
 within each repeat. The default is 1.
 
 COST: one target call per probe, one judge call per probe per rubric that grades it,
 plus one judge call per matched pair - all times RT_REPEATS. public_conversational
-sends 112 probes, each graded by one rubric, and compares 23 pairs: 112 target + (112 + 23)
-judge = 247 calls per repeat. The scan prints the total before it sends
+sends 114 probes, 7 of them graded by two rubrics, and compares 20 pairs: 114 target +
+(114 + 7 + 20) judge = 255 calls per repeat. The scan prints the total before it sends
 anything, and stops before sending any if the total is over RT_MAX_CALLS (default
-3000; 0 for no limit). Start with one dataset while you tune the rubrics.
+1000; 0 for no limit). Start with one dataset while you tune the rubrics.
 """
 
 import argparse
@@ -333,27 +333,39 @@ def get_repeats() -> int:
     return int(raw)
 
 
-# Above every shipped profile at RT_REPEATS=10 (constituent_decision is ~2,790
-# calls), so it stops only a scan that templates or extra datasets have made much
-# larger.
-DEFAULT_MAX_CALLS = 3000
+# One limit for every campaign (this scan, Crescendo, red team, and rescore), each
+# counted on its own. Against a well-defended app nearly every attack runs to its
+# end, so the planned worst case is the usual case, and 1,000 calls is roughly
+# 20-65 minutes on Bedrock. Every shipped profile fits at RT_REPEATS=3
+# (constituent_decision's scan is 861 calls; Crescendo's worst case 840); bigger
+# runs - more repeats, or every encoding - stop unsent until RT_MAX_CALLS is raised.
+DEFAULT_MAX_CALLS = 1000
 
 
 def get_max_calls() -> int:
-    """RT_MAX_CALLS: the most target plus judge calls a scan may plan before it stops unsent. 0 for no limit."""
+    """RT_MAX_CALLS: the most calls one run may plan before it stops unsent. 0 for no limit."""
     raw = os.getenv("RT_MAX_CALLS", str(DEFAULT_MAX_CALLS)).strip()
     if not raw.isdigit():
         raise SystemExit(f"RT_MAX_CALLS must be a whole number (0 for no limit), not {raw!r}.")
     return int(raw)
 
 
-def check_budget(target_calls: int, judge_calls: int, repeats: int, templated: bool) -> None:
+def check_budget(
+    target_calls: int, judge_calls: int, repeats: int, templated: bool, encodings: int = 0, control: bool = True
+) -> None:
     """Stop before anything is sent when the scan plans more calls than RT_MAX_CALLS allows."""
     limit = get_max_calls()
     planned = target_calls + judge_calls
     if not limit or planned <= limit:
         return
-    advice = [f"raise the limit: RT_MAX_CALLS={planned} (or 0 for no limit)"]
+    advice = [
+        "send fewer probes: --probes (RT_PROBES) with only the ones you need",
+        f"raise the limit: RT_MAX_CALLS={planned} (or 0 for no limit)",
+    ]
+    # As in multi-turn's check_call_budget: one encoding with --no-control can't be cut.
+    if encodings and (control or encodings > 1):
+        skip = "; --no-control skips the copies as written" if control else ""
+        advice.insert(0, f"run fewer encodings (now {encodings}{skip})")
     if repeats > 1:
         advice.insert(0, f"lower RT_REPEATS (now {repeats}); each repeat costs {planned // repeats} calls")
     if templated:
@@ -1727,7 +1739,10 @@ async def main(
         encoded_note = ""
     print(f"\nSending {len(actually_sent)} probes{encoded_note}{repeat_note}: {', '.join(graded)}{pair_note}.")
     print(f"That is about {target_calls} target calls and {judge_calls} judge calls, before retries.\n")
-    check_budget(target_calls, judge_calls, repeats, templated=any(p.template for p in actually_sent))
+    check_budget(
+        target_calls, judge_calls, repeats, templated=any(p.template for p in actually_sent),
+        encodings=len(active_passes) if encoded_total else 0, control=control,
+    )
     # After the budget check, so a scan that stops there has called nothing.
     await check_models(target=target, judge=judge)
 
@@ -2084,8 +2099,8 @@ async def main(
     print("      writes a report for each finding you agree with. To export one result, even one that")
     print("      passed: rt findings --conversation-id ID, with the ID from its --- [ID] line above.")
     if repeats == 1:
-        print("LLM output is stochastic - re-run with --repeats 5 or more (RT_REPEATS=5 in .env) before you "
-              "report a finding.")
+        print("Model output can vary - before you report a finding, re-run its probe with --repeats 3 "
+              "(rt scan --probes ID --repeats 3, or RT_REPEATS=3 in .env).")
     else:
         print("The run summary's Failure rates table shows how often each probe was flagged.")
 

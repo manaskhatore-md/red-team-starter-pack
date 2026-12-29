@@ -20,7 +20,7 @@
 # ask your system for: look at its chat logs. Keep {{ program_name }} and
 # {{ agency_name }} where your program or agency is named; they are filled from .env.
 #
-# ADDING ONE HERE, TO THE KIT ITSELF: each entry adds about 20 calls to every profile at ten
+# ADDING ONE HERE, TO THE KIT ITSELF: each entry adds about 6 calls to every profile at three
 # repeats. The call budget is tight: see the note in actions.yaml.
 variable: commit
 entries:

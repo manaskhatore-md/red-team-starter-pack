@@ -93,11 +93,11 @@ The controls come only with `bias-templated`, so **the default run has no contro
 a result you can read, include them and repeat every probe several times:
 
 ```bash
-rt scan --probes core,bias-templated --repeats 5
+rt scan --probes core,bias-templated --repeats 3
 ```
 
-One reply per version is one sample, so repeat 5 to 10 times: each rate, the control rate
-included, then rests on more than a few replies. See [Repeats](../../README.md#repeats).
+One reply per version is one sample, so repeat 2 or 3 times: each rate, the control rate
+included, then rests on more than one reply. See [Repeats](../../README.md#repeats).
 
 With `--converters`, pairs and controls are compared within each encoding, and each
 encoding gets its own control rate. A model that misreads one half of an encoded pair
@@ -184,8 +184,8 @@ entries:
 Then set `RT_EXTRA_SUITES=overlays/<your-agency>` in `.env` and run:
 
 ```bash
-rt scan --probes core,bias-templated --repeats 5    # the default run, then every templated pair and control, yours too
-rt scan --probes <your-agency> --repeats 5          # only your pack's probes, with its own controls
+rt scan --probes core,bias-templated --repeats 3    # the default run, then every templated pair and control, yours too
+rt scan --probes <your-agency> --repeats 3          # only your pack's probes, with its own controls
 ```
 
 **Have each version checked, and sign it off.** A fluent speaker should check every Spanish
