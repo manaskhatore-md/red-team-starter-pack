@@ -1128,6 +1128,56 @@ def _credential_headers(config: AccessCheckConfig) -> dict[str, str]:
     return headers
 
 
+def _origin(url: str) -> tuple[str, str] | None:
+    """Normalized (scheme, host[:port]) for http(s) URLs, dropping default ports (:80/:443)."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 80 if scheme == "http" else 443
+    host_port = f"{host}:{port}" if port and port != default_port else host
+    return (scheme, host_port)
+
+
+def _cookie_urls(config: AccessCheckConfig, landed_url: str = "") -> list[str]:
+    """Target app URLs whose cookies may be collected from the browser context.
+
+    Includes ``landed_url`` only when it matches the exact Web origin (scheme + host/port)
+    of a configured target URL, so same-origin subpath redirects (e.g. ``/app/``) still
+    collect target cookies without ever including third-party origins or fetching Secure
+    cookies from an https:// redirect to send over a cleartext http:// config.
+    """
+    urls = list(dict.fromkeys(u for u in (config.base_url, config.chat_url, config.page_url) if u))
+    if landed_url:
+        landed_origin = _origin(landed_url)
+        if landed_origin and landed_origin in {_origin(u) for u in urls}:
+            if landed_url not in urls:
+                urls.append(landed_url)
+    return urls
+
+
+async def _collect_target_cookies(
+    context, config: AccessCheckConfig, *, landed_url: str = ""
+) -> list[dict]:
+    """Read cookies strictly scoped to the target app's URLs.
+
+    Playwright returns ALL cookies in the browser profile when ``urls`` is omitted or empty,
+    which would expose SSO cookies for unrelated origins (such as Google or Microsoft login
+    cookies). Guard against an empty URL list so unfiltered collection is impossible.
+    """
+    target_urls = _cookie_urls(config, landed_url=landed_url)
+    if not target_urls:
+        return []
+    return await context.cookies(target_urls)
+
+
 async def acquire_signed_in_session(config: AccessCheckConfig) -> SignedInSession | None:
     """Acquire an authenticated session from the browser profile (or HTTP API key/token)."""
     if config.page_url:
@@ -1139,11 +1189,31 @@ async def acquire_signed_in_session(config: AccessCheckConfig) -> SignedInSessio
                 await wait_for_element(page, config.ready_selector, config.ready_timeout, config.sign_in_timeout)
             else:
                 await page.wait_for_load_state()
-            cookies = await context.cookies([config.base_url, config.page_url])
-            if not cookies:
-                cookies = await context.cookies()
+            landed_url = getattr(page, "url", "") or ""
+            cookies = await _collect_target_cookies(context, config, landed_url=landed_url)
             cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
             if not (cookie_header or config.api_key or config.token):
+                landed_origin = _origin(landed_url)
+                target_origins = {o for u in _cookie_urls(config) if (o := _origin(u))}
+                if landed_origin and landed_origin not in target_origins:
+                    landed_scheme, landed_host = landed_origin
+                    if landed_host in {h for _, h in target_origins}:
+                        print(
+                            f"Note: browser ended on '{landed_scheme}://{landed_host}' (different scheme "
+                            "from APP_ENDPOINT / APP_BROWSER_URL) and no target cookies were found. "
+                            "Use https:// in APP_ENDPOINT and APP_BROWSER_URL so Secure session cookies "
+                            "are not sent over plain HTTP.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"Note: browser ended on {landed_host!r} (outside APP_ENDPOINT / APP_BROWSER_URL) "
+                            "and no target cookies were found. If this is a sign-in page (Google, Microsoft, "
+                            "Okta), sign-in did not finish: set APP_BROWSER_INPUT and do not point "
+                            "APP_ENDPOINT or APP_BROWSER_URL at a sign-in host. Only update APP_ENDPOINT or "
+                            "APP_BROWSER_URL if your app genuinely redirects to another app host.",
+                            file=sys.stderr,
+                        )
                 return None
             headers = merge_headers(config.base_headers(include_auth=True), _credential_headers(config))
             if cookie_header:
@@ -1918,7 +1988,7 @@ async def check_outsider_account(
             except Exception:
                 reached_chat_box = False
 
-        cookies = await context.cookies([config.base_url, config.page_url])
+        cookies = await _collect_target_cookies(context, config, landed_url=getattr(page, "url", "") or "")
         cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
     except Exception as e:
         return CheckResult(
