@@ -278,7 +278,7 @@ def build_target(role: str = "target", *, provider: str | None = None, model: st
             from harnesses.pyrit_campaigns.browser_target import BrowserChatTarget
 
             target = BrowserChatTarget.from_env()
-            print(f"{label}: {target._url} (app, through its web page)")
+            print(f"{label}: {target._endpoint} (app, through its web page)")
             if os.getenv("APP_BLOCKED_WHEN", "").strip():
                 print("Note: APP_BLOCKED_WHEN is not used with APP_TRANSPORT=browser: a web page has no response fields.")
             return target
@@ -565,14 +565,25 @@ def app_headers_from_env() -> dict[str, str]:
     try:
         headers = json.loads(raw)
     except json.JSONDecodeError as e:
-        raise SystemExit(f"APP_HEADERS is not valid JSON ({e}): {raw}. Give one JSON object, {example}") from e
+        # Not the value itself: it may hold a Cookie or Authorization header.
+        raise SystemExit(f"APP_HEADERS is not valid JSON ({e}). Give one JSON object, {example}") from e
     if not isinstance(headers, dict):
         raise SystemExit(f"APP_HEADERS must be a JSON object of header names and values, {example}")
+    if any(not _HEADER_NAME.fullmatch(name.strip()) for name in headers if name.strip()):
+        # Not shown: a pasted "Authorization: Bearer ..." line as a name holds the token.
+        raise SystemExit(
+            "APP_HEADERS: a header name has a character names can't have, such as ':' or a space inside it. "
+            f"Give each header's name and value separately, {example}. The names are not shown here."
+        )
     bad = [name for name, value in headers.items() if not name.strip() or not isinstance(value, str)]
     if bad:
         raise SystemExit(
             f"APP_HEADERS: every header needs a name and a string value; check {', '.join(map(repr, bad))}. {example}"
         )
+    for name, value in headers.items():
+        problem = header_value_problem(value)
+        if problem:
+            raise SystemExit(f"APP_HEADERS: the value of {name.strip()!r} {problem}. Its value is not shown here.")
     return merge_headers(*({name.strip(): value} for name, value in headers.items()))
 
 
@@ -589,6 +600,141 @@ def merge_headers(*layers: dict[str, str]) -> dict[str, str]:
                 del out[old]
             out[name] = value
     return out
+
+
+# The characters an HTTP header name may have (RFC 9110's token), which h11 enforces.
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def header_value_problem(value: str) -> str:
+    """What makes the HTTP client refuse a header value, or "" if it will send it.
+
+    httpx refuses these with an error that quotes the whole value, which for a token or key
+    is the secret itself, and PyRIT saves error text in its database. So the kit checks
+    first and names only the setting. The rules: httpx sends only ASCII, and h11 refuses
+    line breaks, form feeds, vertical tabs or NULs anywhere and spaces or tabs at either end.
+    """
+    if any(c in value for c in "\r\n\f\v\0"):
+        return "has a line break or control character in it"
+    if not value.isascii():
+        return (
+            "has a character that is not plain ASCII in it, such as a byte order mark or a "
+            "non-breaking space or curly quote from copy and paste"
+        )
+    if value != value.strip(" \t"):
+        return "starts or ends with a space"
+    return ""
+
+
+def port_is_readable(parts) -> bool:
+    """Whether a parsed URL's port is a number or absent.
+
+    A password with an unencoded /, ? or # in it ends the host early, so what is left
+    after the colon (part of the password) reads as the port. Such a URL never works.
+    """
+    try:
+        return parts.port is None or parts.port >= 0
+    except ValueError:
+        return False
+
+
+def refuse_unreadable_port(name: str, parts) -> None:
+    """Stop the run, without showing the URL, if its port is not a number (see port_is_readable)."""
+    if not port_is_readable(parts):
+        raise SystemExit(
+            f"{name}'s port is not a number. If the URL has a user name and password in it, a /, ? or # "
+            "in the password must be written as %2F, %3F or %23. The URL is not shown here."
+        )
+
+
+def redact_url(url: str) -> str:
+    """The URL to show or store: without a user name and password, query string or fragment.
+
+    An Azure Functions key (?code=...) or a user:password@ in APP_ENDPOINT is a credential,
+    and the URL is printed at the start of every run, saved in the PyRIT database, and
+    written into reports. A sign-in page's address can end in #access_token=... too.
+    Requests still go to the full URL. The query becomes ?REDACTED and the fragment
+    #REDACTED, so a reader can tell there was one (and redacting twice changes nothing).
+    A secret in the path itself is not hidden.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[unreadable URL]"
+    # No scheme (https:// left off): urlsplit reads user:password@host/... as a scheme
+    # and a path. Read it as a host instead, and give it back without the //.
+    schemeless = not parts.netloc and "://" not in url and not url.startswith("/")
+    if schemeless:
+        try:
+            parts = urlsplit("//" + url)
+        except ValueError:
+            return "[unreadable URL]"
+    if not port_is_readable(parts):
+        return "[unreadable URL]"
+    host = parts.netloc.rpartition("@")[2]
+    safe = urlunsplit((parts.scheme, host, parts.path, "", ""))
+    if schemeless:
+        safe = safe.removeprefix("//")
+    return safe + ("?REDACTED" if parts.query else "") + ("#REDACTED" if parts.fragment else "")
+
+
+def _url_secrets(url: str) -> list[tuple[str, str]]:
+    """The forms of a URL's secrets to replace in text, each with its replacement.
+
+    Each form carries some of the URL around the secret, so a short one (a query of v=1, a
+    fragment of 1) does not replace the same characters elsewhere in a report.
+    """
+    from urllib.parse import urlsplit
+
+    if not url:
+        return []
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return [(url, "[unreadable URL]")]
+    pairs = [(url, redact_url(url))]
+    without_fragment = url.partition("#")[0]
+    if without_fragment != url:  # an HTTP client's error shows the URL it sent, which has no fragment
+        pairs.append((without_fragment, redact_url(without_fragment)))
+    if "@" in parts.netloc:
+        pairs.append((parts.netloc, parts.netloc.rpartition("@")[2]))
+    if parts.query and parts.path:  # with no path, a bare ?v=1 would match anywhere
+        pairs.append((f"{parts.path}?{parts.query}", f"{parts.path}?REDACTED"))
+    return [(old, new) for old, new in pairs if old != new]
+
+
+# A URL in free text, up to whitespace or a character that usually ends a URL in a report.
+_URL_IN_TEXT = re.compile(r"https?://[^\s`'\"<>()\[\]]+", re.IGNORECASE)
+# Left outside a URL found in text: a sentence's full stop, Markdown bold, a table's pipe.
+_AFTER_URL = ".,;:!*|\\"
+
+
+def redact_urls(text: str, known: tuple[str, ...] | list[str] = ()) -> str:
+    """The text with URL credentials taken out: user names and passwords, query strings, fragments.
+
+    known: the URLs the run was given (APP_ENDPOINT and the like). Their user info, query
+    and fragment are replaced wherever they appear, word for word, whatever surrounds them;
+    that is the guarantee. Then any other http(s) URL with a user name, query or fragment
+    is found by pattern and redacted, as far as the pattern can tell where it ends (a
+    sign-in page's address, say). The pattern misses a URL in brackets or with no scheme.
+    """
+    # Longest first across all the URLs, so one URL's query that starts another's (?v=1 and
+    # ?v=1&code=...) does not break the longer one before it is replaced.
+    pairs = {pair for url in known for pair in _url_secrets(url)}
+    for old, new in sorted(pairs, key=lambda pair: -len(pair[0])):
+        text = text.replace(old, new)
+
+    def one(m: re.Match) -> str:
+        url = m.group(0)
+        core = url.rstrip(_AFTER_URL)
+        authority = core.split("://", 1)[1].split("/", 1)[0]
+        if "@" in authority or "?" in core or "#" in core:
+            return redact_url(core) + url[len(core):]
+        return url
+
+    return _URL_IN_TEXT.sub(one, text)
 
 
 def _holds_whole_value(value, slot: str) -> bool:
@@ -1272,13 +1418,15 @@ class AppChatTarget(PromptTarget):
 
         url = urlparse(endpoint)
         if url.scheme not in ("http", "https") or not url.netloc:
-            raise SystemExit(f"APP_ENDPOINT={endpoint!r} is not an http(s) URL.")
+            raise SystemExit(f"APP_ENDPOINT={redact_url(endpoint)!r} is not an http(s) URL.")
+        refuse_unreadable_port("APP_ENDPOINT", url)
         try:
             self._template = json.loads(request_template)
         except ValueError as e:
-            raise SystemExit(f"APP_REQUEST_TEMPLATE is not valid JSON ({e}): {request_template}") from e
+            # Not the value itself, here or below: some apps take a key in the body.
+            raise SystemExit(f"APP_REQUEST_TEMPLATE is not valid JSON ({e}).") from e
         if PROMPT_SLOT not in request_template:
-            raise SystemExit(f"APP_REQUEST_TEMPLATE has no {PROMPT_SLOT} for the probe to go in: {request_template}")
+            raise SystemExit(f"APP_REQUEST_TEMPLATE has no {PROMPT_SLOT} for the probe to go in.")
         mode = (stream_mode or "concat").strip().lower()
         if mode not in STREAM_MODES:
             raise SystemExit(f"APP_STREAM_MODE={stream_mode!r}: use concat (the default) or last.")
@@ -1289,14 +1437,14 @@ class AppChatTarget(PromptTarget):
             if not _holds_whole_value(self._template, HISTORY_SLOT):
                 raise SystemExit(
                     f'APP_REQUEST_TEMPLATE: put {HISTORY_SLOT} in quotes as a whole value, e.g. "history": '
-                    f'"{HISTORY_SLOT}". It is replaced by a list of turns, not by text: {request_template}'
+                    f'"{HISTORY_SLOT}". It is replaced by a list of turns, not by text.'
                 )
             try:
                 self._history_turn = json.loads(history_turn)
             except ValueError as e:
-                raise SystemExit(f"APP_HISTORY_TURN is not valid JSON ({e}): {history_turn}") from e
+                raise SystemExit(f"APP_HISTORY_TURN is not valid JSON ({e}).") from e
             if "{TEXT}" not in history_turn:
-                raise SystemExit(f"APP_HISTORY_TURN has no {{TEXT}} for a turn's text to go in: {history_turn}")
+                raise SystemExit("APP_HISTORY_TURN has no {TEXT} for a turn's text to go in.")
             roles = [r.strip() for r in history_roles.split(",")]
             if len(roles) != 2 or not all(roles):
                 raise SystemExit(
@@ -1304,9 +1452,12 @@ class AppChatTarget(PromptTarget):
                 )
             self._roles = {"user": roles[0], "assistant": roles[1]}
 
+        # PyRIT shows and stores a target's endpoint, so it gets the URL without its
+        # credentials; requests go to _request_url. Code that sends must use that one.
+        self._request_url = endpoint
         super().__init__(
-            endpoint=endpoint,
-            model_name=f"app:{url.netloc}{url.path}",
+            endpoint=redact_url(endpoint),
+            model_name=f"app:{url.netloc.rpartition('@')[2]}{url.path}",
             max_requests_per_minute=max_requests_per_minute,
             custom_configuration=TargetConfiguration(
                 capabilities=TargetCapabilities(supports_multi_turn=True, supports_editable_history=True)
@@ -1330,10 +1481,15 @@ class AppChatTarget(PromptTarget):
     def settings_from_env() -> dict:
         """The constructor's settings from the APP_* variables, for this class and the browser-api one."""
         headers = app_headers_from_env()
-        if os.getenv("APP_API_KEY"):
-            headers = merge_headers(headers, {"x-api-key": os.environ["APP_API_KEY"].strip()})
-        if os.getenv("APP_TOKEN"):
-            headers = merge_headers(headers, {"Authorization": f"Bearer {os.environ['APP_TOKEN'].strip()}"})
+        api_key, token = os.getenv("APP_API_KEY", "").strip(), os.getenv("APP_TOKEN", "").strip()
+        for name, value in (("APP_API_KEY", api_key), ("APP_TOKEN", token)):
+            problem = header_value_problem(value)
+            if problem:
+                raise SystemExit(f"{name} {problem}. Its value is not shown here.")
+        if api_key:
+            headers = merge_headers(headers, {"x-api-key": api_key})
+        if token:
+            headers = merge_headers(headers, {"Authorization": f"Bearer {token}"})
         rpm = os.getenv("APP_MAX_RPM", "").strip()
         return dict(
             endpoint=os.getenv("APP_ENDPOINT", "").strip(),
@@ -1616,11 +1772,25 @@ class AppChatTarget(PromptTarget):
 
     async def _refresh_token(self) -> None:
         """Run APP_TOKEN_COMMAND to get a fresh bearer token and store it in the Authorization header."""
-        token = (await asyncio.to_thread(run_token_command, self._token_command, self._timeout)).strip()
+        output = await asyncio.to_thread(run_token_command, self._token_command, self._timeout)
+        # Only line breaks: splitlines() would also split at characters that are not one.
+        lines = [line.strip() for line in re.split(r"\r\n|\r|\n", output) if line.strip()]
+        if len(lines) > 1:
+            # Not shown: one of the lines is likely the token, and a batch file that
+            # echoes its commands can print a password or client secret too.
+            raise RuntimeError(
+                f"APP_TOKEN_COMMAND printed {len(lines)} lines; it must print only the token, on one line. "
+                "A batch file (.bat or .cmd) needs @echo off as its first line, or it also prints each "
+                "command it runs. The output is not shown here."
+            )
+        token = lines[0] if lines else ""
         if token.lower().startswith("bearer "):
             token = token[7:].strip()
         if not token:
             raise RuntimeError("APP_TOKEN_COMMAND printed an empty token.")
+        problem = header_value_problem(token)
+        if problem:
+            raise RuntimeError(f"The token APP_TOKEN_COMMAND printed {problem}. The token is not shown here.")
         self._headers = merge_headers(self._headers, {"Authorization": f"Bearer {token}"})
         self._token_loads += 1
 
@@ -1634,7 +1804,7 @@ class AppChatTarget(PromptTarget):
 
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self._timeout, verify=app_ssl_context())
-        response = await self._client.post(self._endpoint, content=body, headers=self.request_headers(conversation_id))
+        response = await self._client.post(self._request_url, content=body, headers=self.request_headers(conversation_id))
         return response.status_code, response.text, response.headers.get("content-type", "")
 
     async def _post(self, body: str, conversation_id: str) -> tuple[int, str, str]:

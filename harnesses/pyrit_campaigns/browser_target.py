@@ -45,7 +45,7 @@ from urllib.parse import urljoin, urlparse
 from pyrit.models import Message, construct_response_from_request
 from pyrit.prompt_target import PromptTarget, TargetCapabilities, TargetConfiguration, limit_requests_per_minute
 
-from harnesses.pyrit_campaigns.target_factory import AppChatTarget
+from harnesses.pyrit_campaigns.target_factory import AppChatTarget, redact_url, redact_urls, refuse_unreadable_port
 
 DEFAULT_PROFILE = Path.home() / ".rt_browser_profile"
 POLL_SECONDS = 0.25
@@ -98,12 +98,26 @@ async def wait_for_element(tab, selector: str, ready_timeout: float, sign_in_tim
     print(SIGN_IN_NOTE.format(timeout=sign_in_timeout))
     try:
         await box.wait_for(state="visible", timeout=sign_in_timeout * 1000)
-    except PlaywrightTimeout as e:
+    except PlaywrightTimeout:
         raise RuntimeError(
-            f"No element matching APP_BROWSER_INPUT={selector!r} appeared at {tab.url}. If the page "
+            f"No element matching APP_BROWSER_INPUT={selector!r} appeared at {redact_url(tab.url)}. If the page "
             "needs a sign-in, run once without APP_BROWSER_HEADLESS so you can sign in; otherwise the "
             "selector does not match the page."
-        ) from e
+        ) from None  # not chained: Playwright's error can quote the page's full address
+
+
+async def open_page(tab, url: str) -> None:
+    """tab.goto(url), but a failure's error has no credentials from the URL in it.
+
+    Playwright's navigation errors (a timeout, a name that does not resolve, a refused
+    connection) quote the whole URL, and PyRIT saves error text in its database.
+    """
+    try:
+        await tab.goto(url)
+    except Exception as e:  # noqa: BLE001 - any navigation error can quote the URL
+        raise RuntimeError(
+            f"Could not open {redact_url(url)}: {redact_urls(f'{type(e).__name__}: {e}', known=[url])}"
+        ) from None  # not chained, or the original error would show the URL anyway
 
 
 class BrowserChatTarget(PromptTarget):
@@ -134,10 +148,11 @@ class BrowserChatTarget(PromptTarget):
     ):
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https", "file") or not (parsed.netloc or parsed.path):
-            raise SystemExit(f"APP_BROWSER_URL={url!r} is not an http(s) or file URL.")
+            raise SystemExit(f"APP_BROWSER_URL={redact_url(url)!r} is not an http(s) or file URL.")
+        refuse_unreadable_port("APP_BROWSER_URL", parsed)
         super().__init__(
-            endpoint=url,
-            model_name=f"app:{parsed.netloc}{parsed.path} (browser)",
+            endpoint=redact_url(url),
+            model_name=f"app:{parsed.netloc.rpartition('@')[2]}{parsed.path} (browser)",
             max_requests_per_minute=max_requests_per_minute,
         )
         self._url = url
@@ -227,7 +242,7 @@ class BrowserChatTarget(PromptTarget):
             return self._tabs[conversation_id]
 
     async def _open_chat(self, tab) -> None:
-        await tab.goto(self._url)
+        await open_page(tab, self._url)
         await self._wait_for_chat_box(tab)
         if self._new_chat:
             await tab.locator(self._new_chat).first.click()
@@ -361,7 +376,8 @@ class BrowserApiTarget(AppChatTarget):
     ):
         parsed = urlparse(page_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise SystemExit(f"APP_BROWSER_URL={page_url!r} is not an http(s) URL.")
+            raise SystemExit(f"APP_BROWSER_URL={redact_url(page_url)!r} is not an http(s) URL.")
+        refuse_unreadable_port("APP_BROWSER_URL", parsed)
         if (app_settings.get("token_command") or "").strip():
             # The signed-in page sends the requests with its own sign-in, and is reloaded
             # when that lapses, so a token from a command would never be used.
@@ -409,7 +425,7 @@ class BrowserApiTarget(AppChatTarget):
         if self._context is None:
             self._playwright, self._context = await launch_browser(self._channel, self._profile, self._headless)
             self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-        await self._page.goto(self._page_url)
+        await open_page(self._page, self._page_url)
         if self._ready_selector:
             await wait_for_element(self._page, self._ready_selector, self._ready_timeout, self._sign_in_timeout)
         else:
@@ -428,8 +444,8 @@ class BrowserApiTarget(AppChatTarget):
             if time.monotonic() > deadline:
                 if noted:
                     raise RuntimeError(
-                        f"The page did not come back to {self._page_url} after {self._sign_in_timeout:.0f}s "
-                        f"(it is at {self._page.url}). If it needs a sign-in, run once without "
+                        f"The page did not come back to {redact_url(self._page_url)} after {self._sign_in_timeout:.0f}s "
+                        f"(it is at {redact_url(self._page.url)}). If it needs a sign-in, run once without "
                         "APP_BROWSER_HEADLESS so you can sign in."
                     )
                 print(SIGN_IN_NOTE.format(timeout=self._sign_in_timeout))
@@ -441,7 +457,7 @@ class BrowserApiTarget(AppChatTarget):
         return await self._page.evaluate(
             FETCH_SCRIPT,
             {
-                "url": self._endpoint,
+                "url": self._request_url,
                 "body": body,
                 "headers": self.request_headers(conversation_id),
                 "timeoutMs": self._timeout * 1000,
@@ -471,7 +487,8 @@ class BrowserApiTarget(AppChatTarget):
             )
         if result["problem"]:
             raise RuntimeError(
-                f"The browser could not send the request to {self._endpoint}: {result['body']}. An APP_ENDPOINT "
+                f"The browser could not send the request to {self._endpoint}: "
+                f"{redact_urls(result['body'], known=[self._request_url, self._page_url])}. An APP_ENDPOINT "
                 "on another site than APP_BROWSER_URL must allow requests from it (CORS)."
             )
         return result["status"], result["body"], result.get("contentType", "")
