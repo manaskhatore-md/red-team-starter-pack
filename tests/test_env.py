@@ -162,19 +162,36 @@ def test_configure_console_encoding_keeps_utf8_and_custom_error_handlers(monkeyp
         env.configure_console_encoding()
 
 
-def test_every_cli_entry_point_configures_console_encoding():
+def _has_main_guard(tree):
     import ast
 
-    entry_points = []
-    missing = []
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+        ):
+            sides = (test.left, test.comparators[0])
+            has_name = any(isinstance(s, ast.Name) and s.id == "__name__" for s in sides)
+            has_main = any(isinstance(s, ast.Constant) and s.value == "__main__" for s in sides)
+            if has_name and has_main:
+                return True
+    return False
+
+
+def _cli_entry_point_calls():
+    import ast
+
+    results = []
     for folder in ("harnesses", "scripts", "redteam"):
         for path in sorted((env.REPO_ROOT / folder).rglob("*.py")):
-            source = path.read_text(encoding="utf-8")
-            if 'if __name__ == "__main__":' not in source:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            if not _has_main_guard(tree):
                 continue
-            rel = path.relative_to(env.REPO_ROOT).as_posix()
-            entry_points.append(rel)
-            tree = ast.parse(source)
             called = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
@@ -182,9 +199,13 @@ def test_every_cli_entry_point_configures_console_encoding():
                         called.add(node.func.id)
                     elif isinstance(node.func, ast.Attribute):
                         called.add(node.func.attr)
-            if not (called & {"load_settings", "configure_console_encoding"}):
-                missing.append(rel)
+            results.append((path.relative_to(env.REPO_ROOT).as_posix(), called))
+    return results
 
+
+def test_every_cli_entry_point_configures_console_encoding():
+    entry_points = _cli_entry_point_calls()
+    missing = [rel for rel, called in entry_points if not (called & {"load_settings", "configure_console_encoding"})]
     assert len(entry_points) >= 14
     assert missing == []
 
@@ -237,3 +258,51 @@ def test_non_load_settings_entry_points_configure_cp1252_console(monkeypatch):
     with pytest.raises(SystemExit, match="No cURL command pasted"):
         init_wizard.main()
     assert init_out.errors == "backslashreplace"
+
+
+@pytest.mark.parametrize("version", [(3, 12, 0), (3, 13, 1), (3, 14, 0), (4, 0, 0)])
+def test_require_supported_python_accepts_python_312_and_newer(version):
+    from redteam.runtime import require_supported_python
+
+    require_supported_python(version)
+
+
+@pytest.mark.parametrize("version", [(3, 10, 14), (3, 11, 9)])
+def test_require_supported_python_rejects_older_python_with_clear_message(version):
+    from redteam.runtime import require_supported_python
+
+    found = ".".join(str(part) for part in version)
+    with pytest.raises(SystemExit) as exc_info:
+        require_supported_python(version)
+    message = str(exc_info.value)
+    assert "Python 3.12+" in message
+    assert f"found Python {found}" in message
+    assert sys.executable in message
+
+
+def test_every_cli_entry_point_checks_python_version():
+    entry_points = _cli_entry_point_calls()
+    missing = [rel for rel, called in entry_points if not (called & {"load_settings", "require_supported_python"})]
+    assert len(entry_points) >= 14
+    assert missing == []
+
+
+def test_entry_points_stop_cleanly_on_older_python(settings, monkeypatch):
+    from harnesses.pyrit_campaigns import rubrics
+    from redteam import cli
+    from scripts import init_wizard
+
+    monkeypatch.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+
+    with pytest.raises(SystemExit, match=r"requires Python 3\.12\+.*found Python 3\.11\.9"):
+        env.load_settings()
+
+    with pytest.raises(SystemExit, match=r"requires Python 3\.12\+.*found Python 3\.11\.9"):
+        cli.main(["--help"])
+
+    with pytest.raises(SystemExit, match=r"requires Python 3\.12\+.*found Python 3\.11\.9"):
+        rubrics.main(["check"])
+
+    monkeypatch.setattr(sys, "argv", ["init_wizard"])
+    with pytest.raises(SystemExit, match=r"requires Python 3\.12\+.*found Python 3\.11\.9"):
+        init_wizard.main()

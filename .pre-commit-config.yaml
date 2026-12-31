@@ -8,7 +8,8 @@
 #
 # gitleaks looks for API keys, tokens, and private keys in what you are about to
 # commit. It complements .gitignore, which only keeps .env out: it does not stop a
-# key pasted into a script, a notebook, or a finding report.
+# key pasted into a script, a notebook, or a finding report. Keep its rev equal to
+# GITLEAKS_VERSION in .github/workflows/lint.yml, which runs gitleaks on every PR.
 #
 # The first run builds gitleaks from source, so it downloads a Go toolchain into
 # pre-commit's cache. If policy blocks that, install the gitleaks binary instead
@@ -17,8 +18,8 @@
 #
 # ruff-check runs the linter (rules in pyproject.toml) on the Python files you are
 # committing. It reports problems and stops the commit; it does not change your
-# files. Keep its rev equal to the ruff version in requirements-dev.txt, which the
-# lint job on pull requests uses.
+# files. Keep its rev equal to the ruff pin in requirements-dev.txt and version:
+# in .github/workflows/lint.yml (enforced by tests/test_lint_config.py).
 repos:
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1

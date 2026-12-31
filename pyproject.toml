@@ -17,6 +17,9 @@ name = "red-team-starter-pack"
 version = "0.1.0"
 description = "AI red-teaming kit for state agency pilots: the rt command"
 license = "MIT"
+# Matches CI's oldest tested interpreter (.github/workflows/tests.yml) and
+# redteam.runtime.MIN_PYTHON (checked by tests/test_lint_config.py).
+requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
@@ -32,14 +35,30 @@ packages = ["redteam"]
 #
 #   ruff check .
 #
-# The rule set starts small on purpose, so each finding is worth reading:
-#   F  pyflakes: unused imports and variables, names used before they exist, a name
-#      redefined by accident.
-#   B  bugbear: patterns that are usually bugs, e.g. a closure that captures a loop
-#      variable, or a mutable default argument.
-# Add more rules (import order, then a formatter) in their own pull requests.
+# The rule set focuses on real bugs and security mistakes (not style preferences),
+# so each finding is worth reading.
+[tool.ruff]
+target-version = "py312"
+
 [tool.ruff.lint]
-select = ["F", "B"]
+select = [
+    "F",      # pyflakes: unused imports/variables, undefined or redefined names
+    "B",      # bugbear: likely bugs (loop-variable closure, mutable defaults, ...)
+    "ASYNC",  # flake8-async: blocking calls (time.sleep, sync I/O) inside async functions
+    "PLE",    # pylint errors: format-arg mismatches, invalid __all__, ...
+    "PIE",    # flake8-pie: duplicate class fields/enum values, unnecessary pass
+    "ISC001", # single-line implicit string concatenation (missing comma; drop if ruff format is adopted)
+    "S112",   # try-except-continue silently hiding errors
+    "S113",   # HTTP requests without a timeout
+    "S301",   # unsafe pickle deserialization
+    "S307",   # unsafe eval()
+    "S324",   # weak MD5/SHA1 hash without usedforsecurity=False
+    "S501",   # requests/httpx with verify=False (disables TLS verification)
+    "S506",   # unsafe yaml.load() instead of yaml.safe_load()
+    "RUF006", # dangling asyncio.create_task() without keeping a reference
+    "T10",    # leftover debugger statements (breakpoint(), pdb)
+    "PGH004", # bare `# noqa` without a rule code
+]
 ignore = [
     # zip() without strict=: adding strict= changes behavior (it raises when the
     # lengths differ), so it is a per-call decision, not a lint fix.

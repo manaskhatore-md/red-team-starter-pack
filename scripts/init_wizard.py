@@ -27,6 +27,7 @@ from urllib.parse import urljoin, urlsplit
 
 from redteam.cli import MODEL_PROVIDERS
 from redteam.console import configure_console_encoding
+from redteam.runtime import require_supported_python
 from redteam.urls import port_is_readable, redact_url, redact_urls
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -537,6 +538,7 @@ def from_curl_init() -> dict[str, str]:
 
 def main():
     configure_console_encoding()
+    require_supported_python()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--from-curl", action="store_true", help="parse a pasted cURL command instead of asking questions")
     args = parser.parse_args()
