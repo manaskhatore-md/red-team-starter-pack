@@ -17,6 +17,8 @@ RT_ENV_FILE picks the file, and is itself only ever read from the environment:
                      containers, and Cloud Run, where settings are set as variables
 """
 
+from __future__ import annotations
+
 import os
 import sys
 from pathlib import Path
@@ -24,6 +26,7 @@ from pathlib import Path
 import dotenv
 
 from redteam.console import configure_console_encoding
+from redteam.runtime import require_supported_python
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"
@@ -42,6 +45,7 @@ def load_settings() -> str:
         return _loaded
 
     configure_console_encoding()
+    require_supported_python()
 
     choice = os.getenv("RT_ENV_FILE", "").strip()
     if choice.lower() in NO_FILE:
